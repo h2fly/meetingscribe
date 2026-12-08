@@ -313,7 +313,7 @@ def _purge_old_logs(log_dir: Path, days: int = 7) -> None:
 
 # ── 配置 ──────────────────────────────────────────────────────────────────────
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 # Packaged as MeetingScribe.app (PyInstaller, see packaging/). Inside the
 # bundle the script's own directory is read-only and replaced on every update,
@@ -5031,6 +5031,11 @@ def _close_llm_backend(backend, timeout: float) -> bool:
 
 atexit.register(_close_caption_llm_backends)
 
+# GUI exit budget after the window closes (see the end of `_cmd_ui_body`):
+# above the atexit LLM close's 10 s per busy backend (qwen + hymt can both be
+# cached), below "the user notices a ghost app in the Dock".
+_UI_EXIT_WATCHDOG_SEC = 30
+
 
 def _release_caption_models() -> "list[str]":
     """Free the cached llama.cpp translation models so an idle app gives the
@@ -8917,7 +8922,13 @@ def _llm_codex_cli_body(prompt: str, label: str, timeout: int, pcfg: dict,
     except Exception as e:                        # pragma: no cover
         _log("ERR", f"codex output read: {type(e).__name__}: {e}")
     if proc.returncode != 0:
-        blob = (stderr or stdout or "").strip()
+        # Both streams, minus codex's stdin banner: with stdin=DEVNULL it
+        # still prints 「Reading additional input from stdin...」 on stdout,
+        # and `stderr or stdout` let that banner stand in for the real error.
+        blob = "\n".join(
+            ln for ln in f"{stderr or ''}\n{stdout or ''}".splitlines()
+            if ln.strip() and not ln.startswith("Reading additional input")
+        ).strip()
         capacity = _cli_capacity_detail(blob)
         if capacity:
             raise _LLMCallFailed("capacity", "Codex 当前模型容量不足")
@@ -13281,6 +13292,8 @@ def _cmd_ui_body(args, cfg):
             "ctx.cal_pick_title": "从日程选择",
             "ctx.cal_pick_prompt": "本次录音开始于 {ts}，按匹配度排序：",
             "cal.menu.empty": "今天没有日程",
+            "cal.menu.reconnect": "⟳ 重新连接并读取",
+            "cal.menu.settings": "⚙ 日程关联设置…",
             "cal.manual.title": "手动命名",
             "cal.manual.label": "本次录音的名称：",
             "cal.guests_fmt": "{n} 人",
@@ -13625,6 +13638,8 @@ def _cmd_ui_body(args, cfg):
             "ctx.cal_pick_title": "Pick a calendar event",
             "ctx.cal_pick_prompt": "This recording started at {ts}; best matches first:",
             "cal.menu.empty": "Nothing on the calendar today",
+            "cal.menu.reconnect": "⟳ Reconnect and reload",
+            "cal.menu.settings": "⚙ Calendar settings…",
             "cal.manual.title": "Name this recording",
             "cal.manual.label": "Recording name:",
             "cal.guests_fmt": "{n} guests",
@@ -15516,7 +15531,7 @@ def _cmd_ui_body(args, cfg):
                 return _t("cal.err.quota_at", at=detail)
             return _t(key)
 
-        def _cal_refresh(self, force: bool = False):
+        def _cal_refresh(self, force: bool = False, recheck: bool = False):
             """Load today's events. Never blocks the UI.
 
             Stale-while-revalidate: a cached day is painted IMMEDIATELY (so a
@@ -15525,6 +15540,12 @@ def _cmd_ui_body(args, cfg):
             the current answer. Today's calendar is mutable — a meeting can be
             added or moved while the app is closed — so serving the cache
             without revalidating would be quietly wrong.
+
+            ``recheck`` also re-probes the connectors (the slow `claude mcp
+            list` sweep). Only the error state asks for it: there the cached
+            preflight verdict is the very thing that is stale — e.g. the
+            CLI's claude.ai login was renewed after launch — and a plain
+            reload would just replay it and fail again.
             """
             if not self._cal_enabled or self._cal_loading:
                 return
@@ -15566,7 +15587,7 @@ def _cmd_ui_body(args, cfg):
 
             def _work():
                 try:
-                    st = _calendar_preflight()
+                    st = _calendar_preflight(force=recheck)
                     events, err = _calendar_events_cached(
                         day, cfg, status=st, force=fetch_force)
                 except Exception as e:                # pragma: no cover
@@ -15620,11 +15641,12 @@ def _cmd_ui_body(args, cfg):
                 # dead control.
                 self._goto_calendar_settings()
                 return
-            if self._cal_error_key and not self._cal_events:
-                # Nothing to pick from — send them to the card that explains
-                # exactly what to fix instead of opening an empty menu.
-                self._goto_calendar_settings()
-                return
+            # An error with nothing to pick from still opens the menu: the
+            # fix is usually outside the app (re-login, re-authorise a
+            # connector), and once it is done the user wants to retry from
+            # HERE, not detour through the config view. The menu then leads
+            # with the error itself, a reconnect, and a way to the settings.
+            failed = bool(self._cal_error_key and not self._cal_events)
             # Rolled past midnight with the app still open: refetch rather
             # than offer yesterday's list.
             if self._cal_day and self._cal_day != datetime.now().strftime("%Y-%m-%d"):
@@ -15637,6 +15659,16 @@ def _cmd_ui_body(args, cfg):
             now_ev = _pick_current_event(self._cal_events,
                                          window_min=self._cal_window_min)
             actions: list = []
+            act_reconnect = act_settings = None
+            if failed:
+                err = QAction(self._cal_error_message(), menu)
+                err.setEnabled(False)
+                menu.addAction(err)
+                act_reconnect = QAction(_t("cal.menu.reconnect"), menu)
+                act_settings = QAction(_t("cal.menu.settings"), menu)
+                menu.addAction(act_reconnect)
+                menu.addAction(act_settings)
+                menu.addSeparator()
             for ev in self._cal_events:
                 label = f"{ev.start}  {ev.title}" if ev.start else ev.title
                 if now_ev is not None and ev is now_ev:
@@ -15644,7 +15676,7 @@ def _cmd_ui_body(args, cfg):
                 act = QAction(label, menu)
                 actions.append((act, ev))
                 menu.addAction(act)
-            if not self._cal_events:
+            if not self._cal_events and not failed:
                 empty = QAction(_t("cal.menu.empty"), menu)
                 empty.setEnabled(False)
                 menu.addAction(empty)
@@ -15663,7 +15695,8 @@ def _cmd_ui_body(args, cfg):
             act_manual = QAction(_t("cal.menu.manual"), menu)
             act_clear = QAction(_t("cal.menu.clear"), menu)
             act_reload = QAction(_t("cal.menu.refresh"), menu)
-            for a in (act_manual, act_clear, act_reload):
+            for a in ((act_manual, act_clear) if failed
+                      else (act_manual, act_clear, act_reload)):
                 menu.addAction(a)
 
             def _do_apply():
@@ -15705,6 +15738,10 @@ def _cmd_ui_body(args, cfg):
             act_manual.triggered.connect(_defer(_do_manual))
             act_clear.triggered.connect(_defer(_do_clear))
             act_reload.triggered.connect(_defer(lambda: self._cal_refresh(force=True)))
+            if act_reconnect is not None:
+                act_reconnect.triggered.connect(_defer(
+                    lambda: self._cal_refresh(force=True, recheck=True)))
+                act_settings.triggered.connect(_defer(self._goto_calendar_settings))
             global_pos = self.cal_btn.mapToGlobal(
                 self.cal_btn.rect().bottomLeft())
             screen = QGuiApplication.screenAt(global_pos)
@@ -15759,6 +15796,17 @@ def _cmd_ui_body(args, cfg):
             self._render_cal_chip()
             if self._cal_enabled and not self._cal_events:
                 self._cal_refresh()
+
+        def _on_calendar_status(self, st):
+            """Config view re-probed the connectors. If this chip is stuck on
+            a failure and the probe now says the route works, fetch again —
+            the preflight memo was just refreshed, so this costs only the
+            event fetch itself."""
+            self._cal_status = st
+            if (self._cal_enabled and st is not None and st.usable
+                    and self._cal_error_key and not self._cal_loading):
+                _log("CAL", "chip: connectors recovered, refetching")
+                self._cal_refresh(force=True)
 
         def _cal_after_start(self, wav_path: "Path"):
             """Write the sidecar, then fetch linked Notion pages in the background.
@@ -18041,6 +18089,12 @@ def _cmd_ui_body(args, cfg):
             then, self._cal_then = self._cal_then, None
             if then is not None:
                 then(st)
+            # The recording view's chip keeps whatever its last fetch said.
+            # Without this, a 重新检测 that turns the card green left the chip
+            # on 「日程未连接」 from a failure at launch, until a restart.
+            rec = getattr(self.window(), "recording_view", None)
+            if rec is not None and hasattr(rec, "_on_calendar_status"):
+                rec._on_calendar_status(st)
 
         def _on_cal_toggled(self, checked: bool):
             if not checked:
@@ -18409,6 +18463,13 @@ def _cmd_ui_body(args, cfg):
             except Exception as e:
                 _log("ERR", f"Qt closeEvent remove_listeners: {type(e).__name__}: {e}")
             super().closeEvent(ev)
+            # Closing the main window IS quitting — there is no tray icon or
+            # background mode. Don't rely on Qt's "last window closed": any
+            # other live top-level (a Fluent tooltip / flyout is its own
+            # Tool window) keeps the app alive with no window, which the
+            # Dock shows as "Running in Background".
+            _log("PIPELINE", "main window closed; quitting app")
+            QApplication.instance().quit()
 
     # ── Run ───────────────────────────────────────────────────────────────
     _install_device_listeners()
@@ -18431,7 +18492,19 @@ def _cmd_ui_body(args, cfg):
     app.setFont(_app_font)
     win = MainWindow()
     win.show()
-    sys.exit(app.exec())
+    code = app.exec()
+    # The window is gone, so any remaining shutdown work (atexit model
+    # release, joining threads) is invisible to the user — a hang there
+    # leaves a windowless process in the Dock. closeEvent already restored
+    # audio devices and waited for the WAV save; the atexit LLM close waits
+    # at most 10 s per backend. Past that budget, exit hard.
+    _exit_watchdog = threading.Timer(_UI_EXIT_WATCHDOG_SEC,
+                                     lambda: (_log("WARN", "shutdown exceeded "
+                                                   f"{_UI_EXIT_WATCHDOG_SEC}s; forcing exit"),
+                                              os._exit(code)))
+    _exit_watchdog.daemon = True
+    _exit_watchdog.start()
+    sys.exit(code)
 
 
 # ── 入口 ──────────────────────────────────────────────────────────────────────

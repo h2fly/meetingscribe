@@ -39,13 +39,13 @@
     //   "zh" = sherpa-onnx streaming zipformer bilingual zh-en (2023) plus
     //          the FunASR refine pass below. Use it for Chinese meetings.
     // Translation runs after either one (see mt_provider below).
-    "language": "en",
+    "language": "zh",
     // Translation target: "zh" / "en" / "off". Set from the caption panel's
     // dropdown and remembered. Nothing is translated when it is "off" or the
     // same as "language" (the MT model is not even loaded then); in a "zh"
     // session, lines the bilingual model already emits in the target
     // language are skipped. Empty = the other language.
-    "translate_to": "zh",
+    "translate_to": "off",
     // Encoder chunk for "en": 80 / 160 / 560 / 1120 ms. Each is its own
     // export (the chunk is baked into the ONNX graph). A bigger chunk is more
     // accurate but the words appear later. NVIDIA's WER figures:
