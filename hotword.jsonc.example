@@ -39,7 +39,7 @@
 //
 // 留空即可开始。示例：
 //   "hotword": "GKE ChatOps Spanner BigQuery CockroachDB 灰度发布"
-//   "pinned": ["李雷", "Aaron"]
+//   "pinned": ["李雷", "Alice"]
 {
   "hotword": ""
 }

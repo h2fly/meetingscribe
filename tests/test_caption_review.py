@@ -140,7 +140,10 @@ class _Sink:
 def _engine(sink, reply="", **review):
     # Chinese fixtures → a "zh" session, so their translations are wanted.
     cfg = {"live_captions": {"language": "zh", "refine": False,
-                             "review": {"trigger_lines": 1, **review}}}
+                             # Review is off by default now; these tests
+                             # exercise it, so they turn it on.
+                             "review": {"enabled": True, "trigger_lines": 1,
+                                        **review}}}
     eng = ms.LiveCaptionEngine(cfg, sink)
     eng._review_llm = lambda prompt: reply
     return eng
@@ -218,7 +221,7 @@ class TestReviewWorker:
         seen = {}
         sink = _Sink()
         eng = ms.LiveCaptionEngine({"stt": {"funasr": {"hotword": "ChatOps GKE"}},
-             "live_captions": {"review": {"trigger_lines": 1}}}, sink)
+             "live_captions": {"review": {"enabled": True, "trigger_lines": 1}}}, sink)
         eng._review_llm = lambda p: seen.setdefault("prompt", p) and ""
         eng._finalize_segment("我们把流量切到拆特ops上面")
         self._run_once(eng, sink, "never", timeout=2.0)

@@ -116,7 +116,7 @@ class TestLoadConfig:
         monkeypatch.setattr(ms, "CONFIG_FILE", tmp_path / "missing.jsonc")
         monkeypatch.setattr(ms, "CONFIG_DIR", tmp_path)
         cfg = ms.load_config()
-        assert cfg["transcribe_provider"] == "funasr"
+        assert cfg["transcribe_provider"] == "auto"
         assert cfg["mode"] == "meeting"
 
     def test_merges_on_disk_values(self, tmp_path, monkeypatch):
@@ -125,7 +125,7 @@ class TestLoadConfig:
         monkeypatch.setattr(ms, "CONFIG_DIR", tmp_path)
         cfg = ms.load_config()
         assert cfg["mode"] == "interview"
-        assert cfg["transcribe_provider"] == "funasr"  # default preserved
+        assert cfg["transcribe_provider"] == "auto"  # default preserved
 
     def test_deep_merges_nested_stt_config(self, tmp_path, monkeypatch):
         (tmp_path / "cfg.jsonc").write_text(
@@ -674,6 +674,61 @@ class TestResolveAudioDevices:
              patch.object(ms, "_get_current_output_device", return_value="MacBook Air Speakers"):
             plan = ms.resolve_audio_devices()
         assert plan.mic_name == "USB Audio CODEC"
+
+    def test_skips_capture_card_for_mic(self):
+        # Meeting room: an HDMI/camera capture box enumerates as a USB input
+        # ("Capture Inactive", pure silence). It must not win the external-first
+        # pick; the real USB conference mic does.
+        devices = _qd([
+            {"name": "Capture Inactive", "in": 1, "out": 0},
+            {"name": "core-VC", "in": 1, "out": 1},
+            {"name": "MacBook Air Microphone", "in": 1, "out": 0},
+            {"name": "MacBook Air Speakers", "in": 0, "out": 2},
+        ])
+        transport = {
+            "Capture Inactive": "usb ",
+            "core-VC": "usb ",
+            "MacBook Air Microphone": "bltn",
+            "MacBook Air Speakers": "bltn",
+        }
+        with patch.object(ms.sd, "query_devices", return_value=devices), \
+             patch.object(ms, "_coreaudio_device_info", return_value=transport), \
+             patch.object(ms, "_get_system_output_device", return_value="MacBook Air Speakers"), \
+             patch.object(ms, "_get_current_output_device", return_value="MacBook Air Speakers"):
+            plan = ms.resolve_audio_devices()
+        assert plan.mic_name == "core-VC"
+
+    def test_capture_devices_fall_back_to_builtin_mic(self):
+        devices = _qd([
+            {"name": "Cam Link 4K", "in": 2, "out": 0},
+            {"name": "USB3.0 Capture", "in": 2, "out": 0},
+            {"name": "EPSON PJ", "in": 2, "out": 2},
+            {"name": "MacBook Air Microphone", "in": 1, "out": 0},
+            {"name": "MacBook Air Speakers", "in": 0, "out": 2},
+        ])
+        transport = {
+            "Cam Link 4K": "usb ",
+            "USB3.0 Capture": "usb ",
+            "EPSON PJ": "hdmi",
+            "MacBook Air Microphone": "bltn",
+            "MacBook Air Speakers": "bltn",
+        }
+        with patch.object(ms.sd, "query_devices", return_value=devices), \
+             patch.object(ms, "_coreaudio_device_info", return_value=transport), \
+             patch.object(ms, "_get_system_output_device", return_value="MacBook Air Speakers"), \
+             patch.object(ms, "_get_current_output_device", return_value="MacBook Air Speakers"):
+            plan = ms.resolve_audio_devices()
+        assert plan.mic_name == "MacBook Air Microphone"
+        assert "no-mic" not in plan.warnings
+
+    def test_is_capture_device(self):
+        t = {"core-VC": "usb ", "EPSON PJ": "hdmi", "Yeti Stereo Microphone": "usb "}
+        assert ms._is_capture_device("Capture Inactive", t)
+        assert ms._is_capture_device("Elgato HD60 X", t)
+        assert ms._is_capture_device("EPSON PJ", t)
+        assert not ms._is_capture_device("core-VC", t)
+        assert not ms._is_capture_device("Yeti Stereo Microphone", t)
+        assert not ms._is_capture_device("MacBook Air Microphone", {"MacBook Air Microphone": "bltn"})
 
     def test_restore_target_excludes_aggregate(self):
         # User's current default is the Multi-Output Device (aggregate). Restore

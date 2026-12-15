@@ -102,3 +102,62 @@ def test_calendar_ships_disabled():
     d = json.loads(ms._strip_jsonc_comments(
         (Path(ms.__file__).parent / "config.jsonc").read_text(encoding="utf-8")))
     assert d["calendar"]["enabled"] is False
+
+
+def test_asr_model_dropdown_patches_only_its_language(monkeypatch, tmp_path):
+    """The recognizer dropdowns write one key inside `asr_models`; the "en"
+    key of that block must not be confused with any other "en"."""
+    f = tmp_path / "config.jsonc"
+    f.write_text("""{
+  "live_captions": {
+    "language": "en",
+    // 每种会议语言用哪个模型
+    "asr_models": {
+      "en": "nemotron-en-560ms",
+      "zh": "paraformer",   // 中文
+      "other": "nemotron-3.5-320ms"
+    },
+    "translate_to": "zh"
+  }
+}
+""", encoding="utf-8")
+    monkeypatch.setattr(ms, "CONFIG_FILE", f)
+    monkeypatch.setattr(ms, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(ms, "HOTWORD_FILE", tmp_path / "hotword.jsonc")
+    cfg = {"live_captions": {"asr_models": dict(ms._CAPTION_ASR_MODEL_DEFAULTS)}}
+    ms.update_config_values(cfg, {("live_captions", "asr_models", "zh"): "zipformer-2025"})
+    text = f.read_text(encoding="utf-8")
+    assert "// 每种会议语言用哪个模型" in text and "// 中文" in text
+    d = _disk(f)["live_captions"]
+    assert d["asr_models"] == {"en": "nemotron-en-560ms", "zh": "zipformer-2025",
+                               "other": "nemotron-3.5-320ms"}
+    assert d["language"] == "en"
+    assert cfg["live_captions"]["asr_models"]["zh"] == "zipformer-2025"
+
+
+def test_asr_dropdowns_offer_every_default_and_mark_it():
+    rows = {lid: ch for _, rs in ms._SETTINGS_SPEC for _, _, lid, ch in rs}
+    for slot, default in ms._CAPTION_ASR_MODEL_DEFAULTS.items():
+        choices = rows[f"asr_{slot}"]
+        assert default in choices
+        assert all(c in ms._CAPTION_ASR_MODELS for c in choices)
+        marked = [c for c in choices
+                  if ms._caption_asr_option_label(c, slot).endswith("（默认）")]
+        assert marked == [default]
+        assert ms._caption_asr_option_label(default, slot, "en").endswith(" (default)")
+
+
+def test_mt_default_is_the_shipped_one_and_marked():
+    """The code default and the seed config.jsonc agree, and the settings
+    dropdown marks that engine as the default."""
+    d = json.loads(ms._strip_jsonc_comments(
+        (Path(ms.__file__).parent / "config.jsonc").read_text(encoding="utf-8")))
+    default = ms.DEFAULT_CONFIG["live_captions"]["mt_provider"]
+    assert d["live_captions"]["mt_provider"] == default == "hymt"
+    # The label tables live inside the GUI factory, so read them as text.
+    src = Path(ms.__file__).read_text(encoding="utf-8")
+    import re
+    labels = re.findall(r'"cfg\.set\.opt\.mt\.(\w+)": "([^"]*)"', src)
+    assert len(labels) == 4          # 2 engines x (zh, en)
+    assert sorted(k for k, v in labels if "默认" in v) == [default]
+    assert sorted(k for k, v in labels if "default" in v) == [default]

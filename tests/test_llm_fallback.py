@@ -81,7 +81,7 @@ class TestProviderPriorityCache:
         now = [1000.0]
         monkeypatch.setattr(ms.time, "time", lambda: now[0])
 
-        def claude(prompt, label, timeout, model=""):
+        def claude(prompt, label, timeout, model="", **_kw):
             calls.append("claude")
             raise ms._LLMCallFailed("quota", "上限")
 
@@ -106,7 +106,7 @@ class TestProviderPriorityCache:
         monkeypatch.setattr(ms.time, "time", lambda: now[0])
         cfg = _priority_cfg()
 
-        def claude(prompt, label, timeout, model=""):
+        def claude(prompt, label, timeout, model="", **_kw):
             calls.append("claude")
             if len(calls) == 1:
                 raise ms._LLMCallFailed("quota", "上限")
@@ -128,7 +128,7 @@ class TestProviderPriorityCache:
         monkeypatch.setattr(ms.time, "time", lambda: now[0])
         cfg = _priority_cfg()
 
-        def claude(prompt, label, timeout, model=""):
+        def claude(prompt, label, timeout, model="", **_kw):
             calls.append("claude")
             raise ms._LLMCallFailed("quota", "上限")
 
@@ -179,7 +179,7 @@ class TestFallbackDispatch:
     def test_every_failure_kind_falls_through(self, monkeypatch, kind):
         calls = []
 
-        def bad_claude(prompt, label, timeout, model=""):
+        def bad_claude(prompt, label, timeout, model="", **_kw):
             calls.append("claude")
             raise ms._LLMCallFailed(kind, "boom")
 
@@ -195,7 +195,7 @@ class TestFallbackDispatch:
 
     def test_primary_success_never_touches_the_fallback(self, monkeypatch):
         monkeypatch.setattr(ms, "_llm_claude_cli",
-                            lambda p, l, t, model="": "claude answer")
+                            lambda p, l, t, model="", **_kw: "claude answer")
         monkeypatch.setattr(
             ms, "_llm_codex_cli",
             lambda *a, **k: pytest.fail("fallback must not run on success"))
@@ -204,7 +204,7 @@ class TestFallbackDispatch:
     def test_cancellation_never_falls_back(self, monkeypatch):
         """停止任务 is not a provider failure — retrying elsewhere would keep
         burning tokens after the user asked to stop."""
-        def cancelled(prompt, label, timeout, model=""):
+        def cancelled(prompt, label, timeout, model="", **_kw):
             raise ms._PipelineCancelled()
 
         monkeypatch.setattr(ms, "_llm_claude_cli", cancelled)
@@ -215,7 +215,7 @@ class TestFallbackDispatch:
             ms._llm_run("p", "claude", self._cfg(), "标签")
 
     def test_all_failing_exits_with_every_reason(self, monkeypatch, capsys):
-        monkeypatch.setattr(ms, "_llm_claude_cli", lambda p, l, t, model="":
+        monkeypatch.setattr(ms, "_llm_claude_cli", lambda p, l, t, model="", **_kw:
                             (_ for _ in ()).throw(ms._LLMCallFailed("quota", "上限")))
         monkeypatch.setattr(ms, "_llm_codex_cli", lambda *a, **k:
                             (_ for _ in ()).throw(ms._LLMCallFailed("timeout", "慢")))
@@ -228,14 +228,14 @@ class TestFallbackDispatch:
     def test_unknown_fallback_name_is_skipped_not_fatal(self, monkeypatch):
         cfg = self._cfg()
         cfg["llm_fallback"] = ["nope", "codex"]
-        monkeypatch.setattr(ms, "_llm_claude_cli", lambda p, l, t, model="":
+        monkeypatch.setattr(ms, "_llm_claude_cli", lambda p, l, t, model="", **_kw:
                             (_ for _ in ()).throw(ms._LLMCallFailed("quota", "上限")))
         monkeypatch.setattr(ms, "_llm_codex_cli", lambda *a, **k: "ok")
         assert ms._llm_run("p", "claude", cfg, "标签") == "ok"
 
     def test_fallback_uses_its_own_timeout(self, monkeypatch):
         seen = {}
-        monkeypatch.setattr(ms, "_llm_claude_cli", lambda p, l, t, model="":
+        monkeypatch.setattr(ms, "_llm_claude_cli", lambda p, l, t, model="", **_kw:
                             (_ for _ in ()).throw(ms._LLMCallFailed("quota", "上限")))
 
         def codex(prompt, label, timeout, pcfg):
@@ -254,7 +254,7 @@ class TestFallbackDispatch:
             calls.append(("codex_proxy", pcfg["profile"], pcfg["model"]))
             raise ms._LLMCallFailed("error", "proxy down")
 
-        def claude(prompt, label, timeout, model=""):
+        def claude(prompt, label, timeout, model="", **_kw):
             calls.append(("claude", model))
             return "claude answer"
 
@@ -607,7 +607,7 @@ class TestSwitchIsVisibleToTheUI:
     def _patch(self, monkeypatch):
         monkeypatch.setattr(
             ms, "_llm_claude_cli",
-            lambda prompt, label, timeout, model="": (_ for _ in ()).throw(
+            lambda prompt, label, timeout, model="", **_kw: (_ for _ in ()).throw(
                 ms._LLMCallFailed("quota", "用量已达上限")))
         monkeypatch.setattr(ms, "_llm_codex_cli",
                             lambda prompt, label, timeout, pcfg: "codex answer")
