@@ -33,7 +33,9 @@ hiddenimports = ["meetingscribe"]
 # static analysis cannot see.
 for pkg in ("funasr", "modelscope", "jieba", "qfluentwidgets",
             "sherpa_onnx", "llama_cpp", "sounddevice", "_sounddevice_data",
-            "kaldiio", "torchaudio"):
+            "kaldiio", "torchaudio", "mlx",
+            # Translate view OCR (macOS Vision through pyobjc).
+            "Vision"):
     try:
         d, b, h = collect_all(pkg)
     except Exception as e:  # optional backend not installed
@@ -43,12 +45,34 @@ for pkg in ("funasr", "modelscope", "jieba", "qfluentwidgets",
     binaries += b
     hiddenimports += h
 
+# mlx-audio: only the speech-to-text side, and of its models only SenseVoice
+# (transcribe_provider sensevoice_mlx). collect_all("mlx_audio") imports every
+# submodule, and some TTS codecs download weights from Hugging Face at import
+# time — the build hung there. stt.utils.load imports the model package by
+# name, so it has to be listed explicitly.
+try:
+    from PyInstaller.utils.hooks import collect_submodules, collect_data_files
+
+    def _mlx_audio_wanted(name):
+        if name.startswith("mlx_audio.stt.models."):
+            return name.startswith("mlx_audio.stt.models.sensevoice")
+        return name == "mlx_audio" or name.startswith(
+            ("mlx_audio.stt", "mlx_audio.utils", "mlx_audio.audio_io",
+             "mlx_audio.dsp", "mlx_audio.resample", "mlx_audio.base",
+             "mlx_audio.version"))
+
+    hiddenimports += collect_submodules("mlx_audio", filter=_mlx_audio_wanted)
+    datas += collect_data_files("mlx_audio", includes=["stt/**/*"])
+except Exception as e:  # optional: not installed on Intel build machines
+    print(f"[spec] skip mlx_audio: {e}")
+
 # transformers / modelscope / funasr verify dependency versions through
 # importlib.metadata at import time; without the dist-info they raise
 # PackageNotFoundError inside the app.
 for pkg in ("transformers", "modelscope", "funasr", "torch", "tokenizers",
             "huggingface-hub", "safetensors", "tqdm", "regex", "requests",
-            "packaging", "filelock", "numpy", "pyyaml", "sentencepiece"):
+            "packaging", "filelock", "numpy", "pyyaml", "sentencepiece",
+            "mlx", "mlx-metal", "mlx-audio"):
     try:
         datas += copy_metadata(pkg)
     except Exception as e:

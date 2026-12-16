@@ -150,38 +150,50 @@ class TestCaptionLanguage:
         assert ms._caption_language({}) == "en"
 
     def test_junk_falls_back_to_english(self):
-        assert ms._caption_language({"language": "fr"}) == "en"
+        assert ms._caption_language({"language": "klingon"}) == "en"
 
-    def test_zh_defaults_to_the_streaming_paraformer(self):
+    def test_other_languages_are_accepted(self):
+        assert ms._caption_language({"language": "FR"}) == "fr"
+        assert ms._caption_language({"language": "ja"}) == "ja"
+        assert ms._CAPTION_LANGUAGES[:2] == ("en", "zh")
+
+    def test_default_routing(self):
+        """English keeps Nemotron EN 560 ms (1.4 % vs 3.5's 2.3 % WER on the
+        same clip), Chinese the paraformer, anything else Nemotron 3.5."""
+        assert ms._caption_asr_model_url({"language": "en"}) == ms._SHERPA_NEMOTRON_URLS[560]
         assert ms._caption_asr_model_url({"language": "zh"}) == ms._SHERPA_ZH_URLS["paraformer"]
-        assert ms.DEFAULT_CONFIG["live_captions"]["zh_model"] == "paraformer"
+        for lang in ("ja", "fr", "de", "ko"):
+            assert ms._caption_asr_model_url(
+                {"language": lang}) == ms._SHERPA_NEMOTRON35_URLS[320]
+        assert ms.DEFAULT_CONFIG["live_captions"]["asr_models"] == \
+            ms._CAPTION_ASR_MODEL_DEFAULTS
 
-    def test_zh_model_is_selectable(self):
-        for key, url in ms._SHERPA_ZH_URLS.items():
-            assert ms._caption_asr_model_url({"language": "zh", "zh_model": key}) == url
-        assert ms._caption_asr_model_url(
-            {"language": "zh", "zh_model": "zipformer-2023"}) == ms._SHERPA_ZIPFORMER_URL
+    def test_every_model_is_routable(self):
+        for name, url in ms._CAPTION_ASR_MODELS.items():
+            assert ms._caption_asr_model_url(
+                {"language": "en", "asr_models": {"en": name}}) == url
+        assert ms._CAPTION_ASR_MODELS["zipformer-2023"] == ms._SHERPA_ZIPFORMER_URL
+        assert ms._CAPTION_ASR_MODELS["nemotron-3.5-320ms"] == ms._SHERPA_NEMOTRON35_URLS[320]
 
-    def test_zh_model_junk_falls_back_to_paraformer(self):
-        assert ms._caption_asr_model_url(
-            {"language": "zh", "zh_model": "whisper"}) == ms._SHERPA_ZH_URLS["paraformer"]
+    def test_language_key_beats_other(self):
+        lc = {"language": "ja",
+              "asr_models": {"other": "nemotron-3.5-320ms", "ja": "nemotron-3.5-560ms"}}
+        assert ms._caption_asr_model_name(lc) == "nemotron-3.5-560ms"
+        lc["language"] = "fr"
+        assert ms._caption_asr_model_name(lc) == "nemotron-3.5-320ms"
 
-    def test_zh_model_ignored_for_english(self):
-        url = ms._caption_asr_model_url({"language": "en", "zh_model": "zipformer-2025"})
-        assert "nemotron" in url
+    def test_other_never_applies_to_en_or_zh(self):
+        lc = {"asr_models": {"other": "nemotron-3.5-560ms"}}
+        assert ms._caption_asr_model_name(dict(lc, language="en")) == "nemotron-en-560ms"
+        assert ms._caption_asr_model_name(dict(lc, language="zh")) == "paraformer"
 
-    def test_en_picks_nemotron_by_chunk(self):
-        url = ms._caption_asr_model_url({"language": "en", "en_chunk_ms": 1120})
-        assert url == ms._SHERPA_NEMOTRON_URLS[1120]
-        assert "nemotron-speech-streaming-en" in url
-
-    def test_en_chunk_snaps_to_nearest_export(self):
-        assert ms._caption_asr_model_url(
-            {"language": "en", "en_chunk_ms": 500}) == ms._SHERPA_NEMOTRON_URLS[560]
-
-    def test_en_chunk_junk_uses_default(self):
-        assert ms._caption_asr_model_url(
-            {"language": "en", "en_chunk_ms": "x"}) == ms._SHERPA_NEMOTRON_URLS[560]
+    def test_unknown_model_falls_back_to_the_language_default(self):
+        assert ms._caption_asr_model_name(
+            {"language": "zh", "asr_models": {"zh": "whisper"}}) == "paraformer"
+        assert ms._caption_asr_model_name(
+            {"language": "ja", "asr_models": {"other": "whisper"}}) == "nemotron-3.5-320ms"
+        assert ms._caption_asr_model_name(
+            {"language": "en", "asr_models": "junk"}) == "nemotron-en-560ms"
 
     def test_explicit_model_dir_wins_over_language(self, tmp_path, monkeypatch):
         monkeypatch.setattr(ms, "_ensure_sherpa_model",
@@ -193,7 +205,7 @@ class TestCaptionLanguage:
     def test_defaults_ship_in_config(self):
         lc = ms.DEFAULT_CONFIG["live_captions"]
         assert lc["language"] in ms._CAPTION_LANGUAGES
-        assert lc["en_chunk_ms"] in ms._SHERPA_NEMOTRON_URLS
+        assert all(v in ms._CAPTION_ASR_MODELS for v in lc["asr_models"].values())
 
     def test_switching_language_loads_the_other_recognizer(self, monkeypatch):
         """The model is in the ASR cache key: a session after a language
@@ -337,7 +349,7 @@ def test_engine_refine_flow():
 
     eng._load_asr_backend = lambda: _AudioASR(eng)
     eng._load_mt_backend = lambda: _FakeMT()
-    eng._load_refine_backend = lambda: _FakeRefine()
+    eng._load_refine_backend = lambda lang="zh": _FakeRefine()
     assert eng._refine_enabled
     eng.start()
     try:
@@ -432,6 +444,35 @@ def test_partial_throttle():
     assert eng._partial_pending == "第一次出字内容第二次追加"  # …but MT sees it
 
 
+def test_throttled_partial_is_flushed_once_gap_passes():
+    # The last words before a pause used to stay hidden until the endpoint:
+    # nothing re-sent a partial the throttle had held back.
+    events = []
+    eng = ms.LiveCaptionEngine({"live_captions": {"partial_interval_ms": 200}},
+                               lambda ev: events.append(ev))
+    eng._emit_partial("第一次出字内容")
+    eng._emit_partial("第一次出字内容第二次追加")
+    eng._flush_partial()                     # still inside the gap: nothing
+    assert [e["text"] for e in events if e["type"] == "partial"] == ["第一次出字内容"]
+    eng._last_partial_emit -= 1.0            # gap over
+    eng._flush_partial()
+    eng._flush_partial()                     # no duplicate on the next tick
+    assert [e["text"] for e in events if e["type"] == "partial"] == [
+        "第一次出字内容", "第一次出字内容第二次追加"]
+
+
+def test_flush_partial_silent_after_finalize():
+    events = []
+    eng = ms.LiveCaptionEngine({"live_captions": {"partial_interval_ms": 0,
+                                                  "refine": False}},
+                               lambda ev: events.append(ev))
+    eng._emit_partial("进行中的一句话")
+    eng._finalize_segment("进行中的一句话。")
+    n = len(events)
+    eng._flush_partial()
+    assert len(events) == n
+
+
 def test_translation_coalescing():
     sink = _EventSink()
     eng = _make_engine(sink)
@@ -474,7 +515,7 @@ def test_refine_passes_hotword():
 
     eng._load_asr_backend = lambda: _AudioASR(eng)
     eng._load_mt_backend = lambda: _FakeMT()
-    eng._load_refine_backend = lambda: _KwRefine()
+    eng._load_refine_backend = lambda lang="zh": _KwRefine()
     eng.start()
     try:
         eng.feed("mic", np.full(3200, 0.1, dtype=np.float32), 16000)
@@ -490,12 +531,16 @@ def test_refine_enabled_by_default_for_chinese():
     assert ms.LiveCaptionEngine({"live_captions": {"language": "zh"}}, lambda ev: None)._refine_enabled is True
 
 
-def test_refine_off_in_english_mode():
-    """refine re-decodes with paraformer-zh; in an English meeting the
-    per-line sniff missed a short line and refine rewrote it as 「需要。」."""
-    assert ms.LiveCaptionEngine({}, lambda ev: None)._refine_enabled is False
+def test_english_refine_only_with_sensevoice():
+    """English refines with SenseVoice (the default engine). The funasr engine
+    is paraformer-zh: in an English meeting the per-line sniff missed a short
+    line and it rewrote it as 「需要。」, so it stays off for English."""
+    assert ms.LiveCaptionEngine({}, lambda ev: None)._refine_enabled is True
     assert ms.LiveCaptionEngine(
-        {"live_captions": {"language": "en", "refine": True}},
+        {"live_captions": {"language": "en", "refine_engine": "funasr"}},
+        lambda ev: None)._refine_enabled is False
+    assert ms.LiveCaptionEngine(
+        {"live_captions": {"language": "en", "refine": False}},
         lambda ev: None)._refine_enabled is False
 
 
@@ -567,6 +612,34 @@ def test_join_caption_texts_cjk_bare_latin_spaced():
     assert ms._join_caption_texts(["", "  ", "你好"]) == "你好"
 
 
+def test_group_holds_line_whose_speaker_is_pending():
+    """Live: each new line of a monologue opened a paragraph (speaker still
+    None) and merged back when the voice print landed ~0.4 s later."""
+    rows = [{"src": "First line.", "t": 0.0, "speaker": 1},
+            {"src": "second line", "t": 5.0, "speaker": None,
+             "speaker_pending": True}]
+    assert [len(g) for g in ms._group_caption_rows(rows)] == [2]
+    # Voice print lands as a different speaker: now it splits.
+    rows[1].update(speaker=2, speaker_pending=False)
+    assert [len(g) for g in ms._group_caption_rows(rows)] == [1, 1]
+    # No voice print coming (line under min_secs): no evidence of a new
+    # speaker, so it stays in the paragraph.
+    rows[1].update(speaker=None, speaker_pending=False)
+    assert [len(g) for g in ms._group_caption_rows(rows)] == [2]
+
+
+def test_final_event_says_whether_speaker_follows():
+    events = []
+    eng = ms.LiveCaptionEngine({"live_captions": {"refine": False}},
+                               events.append)
+    eng._finalize_segment("Thank you everyone for joining this call",
+                          np.zeros(24000, dtype=np.float32))
+    eng._finalize_segment("Short one here", np.zeros(800, dtype=np.float32))
+    finals = [e for e in events if e["type"] == "final"]
+    assert [f["speaker_pending"] for f in finals] == [True, False]
+    assert eng._spk_queue.qsize() == 1
+
+
 def test_group_caption_rows_merges_close_rows():
     rows = [
         {"src": "第一句", "t": 100.0},
@@ -577,11 +650,71 @@ def test_group_caption_rows_merges_close_rows():
     assert [len(g) for g in groups] == [2, 1]
 
 
-def test_group_caption_rows_respects_max_chars():
-    rows = [{"src": "长" * 80, "t": 100.0 + i * 0.5} for i in range(3)]
+def _para_texts(rows, **kw):
+    return [ms._join_caption_texts([p["src"] for p in ps])
+            for _why, ps in ms._caption_paragraphs(rows, **kw)]
+
+
+def test_paragraphs_respect_max_chars():
+    rows = [{"src": "长" * 79 + "。", "t": 100.0 + i * 0.5} for i in range(3)]
+    paras = ms._caption_paragraphs(rows, gap_secs=2.5, max_chars=120)
+    # the first paragraph reaches 160 chars after two lines → third anew
+    assert [len(ps) for _w, ps in paras] == [2, 1]
+
+
+def test_group_caption_rows_without_punctuation_closes_at_twice_max_chars():
+    rows = [{"src": "长" * 80, "t": 100.0 + i * 0.5} for i in range(4)]
     groups = ms._group_caption_rows(rows, gap_secs=2.5, max_chars=120)
-    # first group reaches 160 chars after two rows → third starts anew
-    assert [len(g) for g in groups] == [2, 1]
+    assert [len(g) for g in groups] == [3, 1]
+
+
+_S = ["The first sentence is here.", "The second one follows it.",
+      "A third sentence comes next.", "Then there is a fourth one.",
+      "And this makes it the fifth.", "The sixth sentence is long.",
+      "Seventh and final sentence."]
+
+
+def test_paragraph_breaks_inside_a_line_after_max_sentences():
+    """Live 2026-12-13 11:19: every line was a 20 s cap cut ending mid-
+    sentence, so a break that waited for a line END never came. The break
+    now lands right after the sentence that completes the count — inside
+    the line — and the rest of that line opens the next paragraph."""
+    rows = [{"src": " ".join(_S[:3]), "t": 100.0},
+            {"src": " ".join(_S[3:6]) + " intent on preserving the", "t": 101.0},
+            {"src": "existing order. " + _S[6], "t": 102.0}]
+    paras = _para_texts(rows, gap_secs=30, max_chars=10000, max_sentences=5)
+    assert paras == [" ".join(_S[:5]),
+                     _S[5] + " intent on preserving the existing order. " + _S[6]]
+
+
+def test_a_sentence_still_being_spoken_never_counts():
+    # Four sentences on screen and the fifth half-said: no break yet.
+    rows = [{"src": " ".join(_S[:4]) + " and the fifth is still", "t": 100.0}]
+    assert len(_para_texts(rows, max_chars=10000, max_sentences=5)) == 1
+
+
+def test_paragraph_split_carries_the_per_sentence_translation():
+    row = {"src": " ".join(_S[:3]), "t": 100.0, "dst": "一。二。三。",
+           "dst_units": [[_S[0], "一。"], [_S[1], "二。"], [_S[2], "三。"]]}
+    paras = ms._caption_paragraphs([row], max_chars=10000, max_sentences=2)
+    assert [[p["dst"] for p in ps] for _w, ps in paras] == [["一。", "二。"], ["三。"]]
+    # Units that no longer match the line (refined since): whole
+    # translation on the first piece, nothing lost.
+    row["src"] = row["src"].replace("first", "1st")
+    paras = ms._caption_paragraphs([row], max_chars=10000, max_sentences=2)
+    assert [p["dst"] for _w, ps in paras for p in ps] == ["一。二。三。", None, None]
+
+
+def test_group_caption_rows_sentence_count_ignores_decimals():
+    assert ms._caption_sentence_count("预算是 44.5 万。还有 3.2%。") == 2
+    assert ms._caption_ends_sentence("说完了。”")
+    assert not ms._caption_ends_sentence("preserving the")
+
+
+def test_zero_sentences_disables_sentence_limit():
+    rows = [{"src": "A. B. C.", "t": 100.0 + i} for i in range(5)]
+    assert len(_para_texts(rows, gap_secs=30, max_chars=10000,
+                           max_sentences=0)) == 1
 
 
 def test_group_caption_rows_gap_zero_disables_merging():
@@ -628,10 +761,14 @@ def test_long_silence_still_breaks():
 def test_monologue_is_bounded_by_max_chars():
     """Without a cap a 20-minute monologue becomes one unbounded paragraph,
     and every appended line then re-renders an ever-growing block."""
-    rows = [_row(i, 1, src="字" * 300) for i in range(4)]
+    rows = [_row(i, 1, src="字" * 299 + "。") for i in range(4)]
+    paras = _para_texts(rows, max_chars=800)
+    assert len(paras) > 1 and all(len(p) <= 800 + 300 for p in paras)
+    # No punctuation at all: still bounded, at twice the cap.
+    rows = [_row(i, 1, src="字" * 300) for i in range(8)]
     groups = ms._group_caption_rows(rows, max_chars=800)
     assert len(groups) > 1
-    assert all(sum(len(r["src"]) for r in g) <= 800 + 300 for g in groups)
+    assert all(sum(len(r["src"]) for r in g) <= 1600 + 300 for g in groups)
 
 
 def test_never_merges_across_roles_even_with_the_loose_gap():
@@ -645,41 +782,11 @@ def test_never_merges_across_roles_even_with_the_loose_gap():
 def test_defaults_match_the_shipped_config():
     lc = ms.DEFAULT_CONFIG["live_captions"]
     assert lc["merge_gap_ms"] == 30000
-    assert lc["merge_max_chars"] == 800
+    assert lc["merge_max_chars"] == 1600
+    assert lc["paragraph_max_sentences"] == 8
 
 
-# ── MT worker correct+translate path (①) ─────────────────────────────────────
-
-class _FakeFixMT:
-    def __init__(self):
-        self.calls = []
-
-    def translate(self, text):
-        return "EN:" + text
-
-    def correct_and_translate(self, text, context):
-        self.calls.append((text, list(context)))
-        return "FIXED:" + text, "EN:" + text
-
-
-def test_mt_worker_uses_correct_and_translate_for_finals():
-    sink = _EventSink()
-    eng = ms.LiveCaptionEngine(_zh_cfg(), sink)
-    backend = _FakeFixMT()
-    eng._load_asr_backend = lambda: _FakeASR(eng)
-    eng._load_mt_backend = lambda: backend
-    eng.start()
-    try:
-        eng.feed("mic", np.random.rand(4800).astype(np.float32) * 0.5, 16000)
-        refined = sink.wait_for("refined")
-        assert refined and refined["text"].startswith("FIXED:")
-        tr = sink.wait_for("translation")
-        assert tr and tr["text"].startswith("EN:")
-        # rolling context recorded the corrected line
-        assert list(eng._mt_context) == ["FIXED:你好世界"]
-    finally:
-        eng.stop()
-
+# ── MT worker translate path ─────────────────────────────────────────────────
 
 def test_mt_worker_plain_translate_backend_still_works():
     sink = _EventSink()
@@ -720,8 +827,8 @@ def test_refine_backlog_default_from_config():
 def test_refine_queue_carries_pre_refine_text():
     eng = ms.LiveCaptionEngine({"live_captions": {"language": "zh"}}, lambda ev: None)
     eng._finalize_segment("原始文本", np.zeros(16000, dtype=np.float32))
-    sid, audio, before = eng._refine_queue.get_nowait()
-    assert (sid, before) == (1, "原始文本") and audio.size == 16000
+    sid, audio, before, lang = eng._refine_queue.get_nowait()
+    assert (sid, before, lang) == (1, "原始文本", "zh") and audio.size == 16000
 
 
 def test_refine_logs_duration_and_whether_text_changed(monkeypatch):
@@ -744,7 +851,7 @@ def test_refine_logs_duration_and_whether_text_changed(monkeypatch):
 
     eng._load_asr_backend = lambda: _AudioASR(eng)
     eng._load_mt_backend = lambda: _FakeMT()
-    eng._load_refine_backend = lambda: _FakeRefine()
+    eng._load_refine_backend = lambda lang="zh": _FakeRefine()
     eng.start()
     try:
         eng.feed("mic", np.full(3200, 0.1, dtype=np.float32), 16000)
@@ -769,7 +876,7 @@ def test_mt_latency_logged(monkeypatch):
         eng.stop()
     line = next((msg for cat, msg in logged
                  if cat == "CAPTION" and msg.startswith("mt seg=")), None)
-    assert line and "took=" in line and "corrected=False" in line
+    assert line and "took=" in line
 
 
 def test_partial_gate_uses_partial_cost_not_fix_cost():
@@ -1172,64 +1279,39 @@ def _mt_provider_engine(provider):
 
 def test_mt_provider_defaults_to_marian(monkeypatch):
     """With one recognition path there is no mode to follow: opus-mt is the
-    default, NLLB stays reachable by name."""
+    default."""
     monkeypatch.setattr(ms, "_caption_backend_cache", {})
     monkeypatch.setattr(ms, "_MarianCaptionMT", lambda lc: "marian-backend")
-    monkeypatch.setattr(ms, "_NLLBCaptionMT", lambda lc: "nllb-backend")
     for provider in ("default", "", "marian", "opus", "opus-mt", " MARIAN "):
         assert _mt_provider_engine(provider)._load_mt_backend() == "marian-backend"
 
 
-def test_mt_provider_nllb_selected_by_name(monkeypatch):
+def test_retired_mt_providers_load_hymt(monkeypatch):
+    """qwen / nllb were removed; a config still naming one gets Hy-MT."""
     monkeypatch.setattr(ms, "_caption_backend_cache", {})
+    class _FakeHYMT:
+        def __init__(self, *a, **k):
+            pass
+
+        def set_hotword(self, hotword, phrases=None):
+            pass
+
+    monkeypatch.setattr(ms, "_HYMTCaptionMT", _FakeHYMT)
     monkeypatch.setattr(ms, "_MarianCaptionMT", lambda lc: "marian-backend")
-    monkeypatch.setattr(ms, "_NLLBCaptionMT", lambda lc: "nllb-backend")
-    assert _mt_provider_engine("nllb")._load_mt_backend() == "nllb-backend"
+    for provider in ("qwen", "nllb", " NLLB "):
+        assert isinstance(_mt_provider_engine(provider)._load_mt_backend(),
+                          _FakeHYMT)
 
 
-def test_marian_and_nllb_cached_separately(monkeypatch):
-    calls = []
-    monkeypatch.setattr(ms, "_caption_backend_cache", {})
-    monkeypatch.setattr(ms, "_MarianCaptionMT",
-                        lambda lc: calls.append("m") or "marian-backend")
-    monkeypatch.setattr(ms, "_NLLBCaptionMT",
-                        lambda lc: calls.append("n") or "nllb-backend")
-    _mt_provider_engine("marian")._load_mt_backend()
-    _mt_provider_engine("nllb")._load_mt_backend()
-    _mt_provider_engine("marian")._load_mt_backend()      # cached
-    assert calls == ["m", "n"]
-
-
-def test_nllb_reads_its_own_config_block(monkeypatch):
-    """mt_model / mt_int8 moved out of the deleted "accurate" block."""
-    seen = {}
-    monkeypatch.setattr(ms, "_caption_backend_cache", {})
-    monkeypatch.setattr(ms, "_NLLBCaptionMT",
-                        lambda lc: seen.setdefault("nllb", lc.get("nllb")))
-    ms.LiveCaptionEngine(
-        {"live_captions": {"mt_provider": "nllb",
-                           "nllb": {"mt_model": "x/y", "mt_int8": False}}},
-        lambda ev: None)._load_mt_backend()
-    assert seen["nllb"] == {"mt_model": "x/y", "mt_int8": False}
-
-
-# ── glossary: fuzzy matching is for CJK-mixed lines only ─────────────────────
-
-def test_glossary_no_fuzzy_noise_on_english():
-    hw = ["Acme", "ChatOps", "GKE", "Portland"]
-    assert ms._glossary_candidates(
-        "Now we were told about this RFP around four days", hw) == []
-
-
-def test_glossary_literal_hits_still_work_on_english():
-    hw = ["ChatOps", "GKE"]
-    out = ms._glossary_candidates(
-        "We use ChatOps for approvals and GKE for workloads", hw)
-    assert out == ["ChatOps", "GKE"]
-
-
-def test_glossary_fuzzy_still_works_on_cjk_mixed():
-    assert "ChatOps" in ms._glossary_candidates("拆特ops的审批流程", ["ChatOps"])
+def test_load_config_maps_retired_mt_provider_to_hymt(tmp_path, monkeypatch):
+    cfg_file = tmp_path / "config.jsonc"
+    cfg_file.write_text('{"live_captions": {"mt_provider": "qwen"}}',
+                        encoding="utf-8")
+    monkeypatch.setattr(ms, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(ms, "CONFIG_FILE", cfg_file)
+    monkeypatch.setattr(ms, "_load_hotword_store",
+                        lambda: {"terms": [], "phrases": []})
+    assert ms.load_config()["live_captions"]["mt_provider"] == "hymt"
 
 
 # ── the in-flight line gets the same stutter collapse as finalized ones ──────
@@ -1383,13 +1465,18 @@ class TestSherpaHypothesisAdvance:
 
     def test_endpoint_resets_hypothesis_state(self):
         asr = _sherpa_with(["第一段内容", ""])
+        asr._soft_cut = True    # transducer path: warm-up after a pause
         finals = []
         asr._emit_final = lambda t, a=None: finals.append(t)
         asr._rec.endpoint_at = {0}
         asr._rec.step()
         asr.accept(np.zeros(1600, dtype=np.float32))
         assert finals == ["第一段内容"]
-        assert asr._raw_hyp == "" and asr._clean_hyp == ""
+        # After the reset the last second is fed again (warm-up); what the
+        # recognizer then holds is the baseline, and nothing is shown yet.
+        assert asr._clean_hyp == ""
+        assert asr._raw_hyp == asr._rec.get_result(asr._stream).strip()
+        assert asr.preroll_secs == pytest.approx(1600 / 16000)
 
     def test_flush_resets_state(self):
         asr = _sherpa_with(["未断句的内容"])
@@ -1686,7 +1773,8 @@ class TestCaptionLanguageSwitch:
         assert eng._lang_request == "zh"
 
     def test_switch_flushes_old_model_then_loads_new(self, monkeypatch):
-        eng = self._engine("en")
+        # funasr engine: refine is zh-only, so the switch must toggle it.
+        eng = self._engine("en", refine_engine="funasr")
         old = _NamedASR("nemotron")
         loaded = []
         monkeypatch.setattr(eng, "_load_asr_backend",
@@ -1836,3 +1924,637 @@ def test_transducer_dir_still_loads_a_transducer(tmp_path, fake_sherpa):
     ms._SherpaCaptionASR({"asr_model_dir": str(d)}, lambda t: None,
                          lambda t, a=None: None)
     assert fake_sherpa.calls == ["transducer"]
+
+
+# ── English line punctuation ─────────────────────────────────────────────
+class TestPunctuateEn:
+    def test_without_model_only_closes_the_line(self):
+        assert ms._caption_punctuate_en("we should move to AWS") == \
+            "We should move to AWS."
+
+    def test_open_ending_gets_no_period(self):
+        assert ms._caption_punctuate_en("so the point is about") == \
+            "So the point is about"
+
+    def test_model_marks_are_taken_but_not_its_casing(self):
+        model = lambda t: "SO, it's NOT possible. BECAUSE stack is NOT there"
+        out = ms._caption_punctuate_en(
+            "so it's not possible because stack is not there", model)
+        assert out == "So, it's not possible. Because stack is not there."
+
+    def test_model_sees_lowercase_and_acronyms_survive(self):
+        seen = {}
+        def model(t):
+            seen["in"] = t
+            return "moving to aws, is simply adding complexity"
+        out = ms._caption_punctuate_en("moving to AWS is simply adding complexity", model)
+        assert seen["in"] == "moving to aws is simply adding complexity"
+        assert out == "Moving to AWS, is simply adding complexity."
+
+    def test_existing_marks_win_and_question_kept(self):
+        model = lambda t: "yeah. nicola,, do you want to go fast"
+        out = ms._caption_punctuate_en("Yeah, Nicola, do you want to go fast?", model)
+        assert out == "Yeah, Nicola, do you want to go fast?"
+
+    def test_word_count_mismatch_ignores_model(self):
+        model = lambda t: "totally different output"
+        assert ms._caption_punctuate_en("one two three four", model) == \
+            "One two three four."
+
+    def test_model_error_falls_back(self):
+        def model(t):
+            raise RuntimeError("boom")
+        assert ms._caption_punctuate_en("hello there", model) == "Hello there."
+
+
+class TestEngineAppliesPunct:
+    def test_english_final_is_punctuated_chinese_untouched(self):
+        events = []
+        eng = ms.LiveCaptionEngine({"live_captions": {"refine": False,
+                                    "translate_to": "off"}}, events.append)
+        eng._en_punct = lambda t: t.replace("possible ", "possible. ")
+        eng._finalize_segment("it is not possible because stack is not there")
+        eng._finalize_segment("我们把流量切过去")
+        finals = [e["text"] for e in events if e.get("type") == "final"]
+        assert finals[0] == "It is not possible. Because stack is not there."
+        assert finals[1] == "我们把流量切过去"
+
+    def test_disabled_by_config(self):
+        events = []
+        eng = ms.LiveCaptionEngine({"live_captions": {"en_punct": False,
+                                    "translate_to": "off"}}, events.append)
+        eng._finalize_segment("it is not possible")
+        assert [e["text"] for e in events if e.get("type") == "final"] == \
+            ["it is not possible"]
+
+
+class TestMtWrongLanguage:
+    def test_chinese_left_in_english_target(self):
+        assert ms._mt_wrong_language("那该如何提高成功率呢？", "那么，该如何提高成功率呢？", False)
+        assert not ms._mt_wrong_language("那该如何提高成功率呢？", "How can we raise it?", False)
+
+    def test_english_left_in_chinese_target(self):
+        assert ms._mt_wrong_language("we should move to aws", "We should move to AWS.", True)
+        assert not ms._mt_wrong_language("we should move to aws", "我们应该迁到 AWS。", True)
+        assert not ms._mt_wrong_language("OK", "OK", True)   # too short to judge
+
+
+class TestHymtRetry:
+    def _mt(self, replies):
+        mt = ms._HYMTCaptionMT.__new__(ms._HYMTCaptionMT)
+        mt._prompt_tpl = "{dst_lang}{glossary}{text}"
+        mt._context_tpl = "{dst_lang}{glossary}{context}{text}"
+        mt._hotwords = []
+        mt._glossary_max = 12
+        prompts = []
+        def complete(prompt):
+            prompts.append(prompt)
+            return replies.pop(0)
+        mt._complete = complete
+        return mt, prompts
+
+    def test_chinese_reply_for_english_target_is_retried(self):
+        mt, prompts = self._mt(["那么，该如何提高成功率呢？", "So how do we raise the odds?"])
+        assert mt.translate("那该如何提高成功率呢？") == "So how do we raise the odds?"
+        assert len(prompts) == 2 and prompts[1].startswith("Translate the following segment into English")
+
+    def test_right_language_is_not_retried(self):
+        mt, prompts = self._mt(["How do we raise the odds?"])
+        assert mt.translate("那该如何提高成功率呢？") == "How do we raise the odds?"
+        assert len(prompts) == 1
+
+    def test_failed_retry_keeps_first_reply(self):
+        mt, _ = self._mt(["那么，该如何？", "仍然是中文"])
+        assert mt.translate("那该如何提高成功率呢？") == "那么，该如何？"
+
+
+class TestPunctPartial:
+    def test_partial_gets_marks_but_no_closing_period(self):
+        model = lambda t: "it's not possible. because stack"
+        assert ms._caption_punctuate_en("it's not possible because stack", model, close=False) \
+            == "It's not possible. Because stack"
+
+    def test_partial_without_model_is_untouched(self):
+        assert ms._caption_punctuate_en("it's not possible", None, close=False) == "it's not possible"
+
+
+class TestSenseVoiceRefine:
+    def test_engine_default_and_fallback(self):
+        assert ms._caption_refine_engine({}) == "sensevoice"
+        assert ms._caption_refine_engine({"refine_engine": "FunASR"}) == "funasr"
+        assert ms._caption_refine_engine({"refine_engine": "bogus"}) == "sensevoice"
+
+    def test_foreign_script_reply_is_discarded(self):
+        r = ms._SenseVoiceRefine.__new__(ms._SenseVoiceRefine)
+        class _St:
+            def __init__(s, text): s.result = type("R", (), {"text": text})()
+            def accept_waveform(s, sr, a): pass
+        class _Rec:
+            def __init__(s, text): s.text = text
+            def create_stream(s): return _St(s.text)
+            def decode_stream(s, st): pass
+        r._rec = _Rec("あああ。")
+        assert r.transcribe(np.zeros(1600, dtype=np.float32)) == ""
+        r._rec = _Rec("我们最终看的是整体的预算。")
+        assert r.transcribe(np.zeros(1600, dtype=np.float32)) == "我们最终看的是整体的预算。"
+
+    def test_refine_worker_uses_sensevoice(self):
+        events = []
+        eng = ms.LiveCaptionEngine({"live_captions": {"language": "zh",
+                                    "translate_to": "off"}}, events.append)
+        sv = ms._SenseVoiceRefine.__new__(ms._SenseVoiceRefine)
+        sv.transcribe = lambda audio: "我们最终看的是整体的预算。"
+        eng._load_refine_backend = lambda lang="zh": sv
+        eng._refine_queue.put((7, np.zeros(16000, dtype=np.float32), "我们这边看的是整体的预算"))
+        eng._refine_queue.put(None)
+        eng._refine_worker()
+        refined = [e for e in events if e.get("type") == "refined"]
+        assert refined == [{"type": "refined", "id": 7, "text": "我们最终看的是整体的预算。"}] or \
+            (refined and refined[0]["text"] == "我们最终看的是整体的预算。")
+
+
+def test_models_missing_lists_sensevoice_for_zh(tmp_path, monkeypatch):
+    monkeypatch.setattr(ms, "CONFIG_DIR", tmp_path)
+    lc = {"language": "zh", "translate_to": "off", "asr_model_dir": "/x",
+          "speaker_id": {"enabled": False}}
+    assert ms._models_missing_for_captions({}, lc) == [("SenseVoice Small", 230)]
+    d = tmp_path / "models" / ms._SENSEVOICE_STEM
+    d.mkdir(parents=True)
+    for f in ms._SENSEVOICE_FILES:
+        (d / f).write_bytes(b"x")
+    assert ms._models_missing_for_captions({}, lc) == []
+
+
+# ── English refine: SenseVoice re-decode merged into the streaming line ─────
+
+class TestEnglishRefineMerge:
+    M = staticmethod(ms._merge_en_refine)
+
+    def test_truncated_word_completed_names_kept(self):
+        """The live case: Nemotron cut "disasters" to "disas"; SenseVoice
+        hears the word but misspells every name in the line."""
+        out = self.M(
+            "Albert Camus and Simone de Beauvoir met when De Beauvoir "
+            "asked about natural disas?",
+            "Albert Camu and Simonemon de Bouvois met when de Bovois "
+            "asked about natural disasters.")
+        assert out == ("Albert Camus and Simone de Beauvoir met when "
+                       "De Beauvoir asked about natural disasters?")
+
+    def test_ordinary_words_and_skipped_word_taken(self):
+        assert self.M("then suffing has produced two losses.",
+                      "then suffering has produced two losses.") == \
+            "then suffering has produced two losses."
+        assert self.M("The poet explored similar sentiment here.",
+                      "The poet explored a similar sentiment here.") == \
+            "The poet explored a similar sentiment here."
+        assert self.M("making us lessable of overcoming it.",
+                      "making us less capable of overcoming it.") == \
+            "making us less capable of overcoming it."
+
+    def test_hotword_is_protected(self):
+        assert self.M("We deploy to Kubernetes today.",
+                      "We deploy to Cooper Nettis today.", {"kubernetes"}) == \
+            "We deploy to Kubernetes today."
+        assert self.M("we call the Atlas agent now",
+                      "we call the snore agent now", set()) == \
+            "we call the Atlas agent now"
+
+    def test_acronym_kept_even_at_sentence_start(self):
+        """Measured earlier: a whole-line SenseVoice replace turned AWS into "A"."""
+        assert self.M("AWS bills us monthly. We use AWS heavily.",
+                      "A bills us monthly. We use A heavily.") == \
+            "AWS bills us monthly. We use AWS heavily."
+
+    def test_sensevoice_own_errors_not_taken(self):
+        """Seen replaying three real English clips: SenseVoice stutters,
+        truncates, respaces and mis-hears numbers."""
+        cases = [
+            ("Disputed. Marriott argues people today read less.",
+             "Disputed. Marriottt argues people today day read less."),
+            ("works by dickens or the reformation itself.",
+             "works by dickckens or the reformformation itself."),
+            ("the audiovisual appeal of video.", "the audiovis appeal of video."),
+            ("the rise of smartphones. Today. They called",
+             "the rise of smart phones to day. They called"),
+            ("data from three hundred eighty Australians with",
+             "data from 11380 Australians with"),
+        ]
+        for stream, heard in cases:
+            assert self.M(stream, heard) == stream
+
+    def test_name_seen_capitalized_earlier_is_protected(self):
+        names = ms._en_names_in("as Oscar Marriott suggests in his book")
+        assert "marriott" in names and "as" not in names
+        assert self.M("research cited by marriott also suggests",
+                      "research cited by marrit also suggests", names) == \
+            "research cited by marriott also suggests"
+
+    def test_edge_words_from_preroll_dropped(self):
+        """The 0.5 s preroll decodes the previous line's last word."""
+        assert self.M("Camus gave a poignant answer.",
+                      "disasters. Camus gave a poignant answer.") == \
+            "Camus gave a poignant answer."
+
+    def test_sentence_break_disagreement_not_spliced(self):
+        """stream "refuse? It argued" vs "refuse it. He argued" must not
+        become "It he argued"."""
+        assert self.M("Why refuse? It argued that joy matters.",
+                      "Why refuse it. He argued that joy matters.") == \
+            "Why refuse? It argued that joy matters."
+
+    def test_unrelated_redecode_ignored(self):
+        assert self.M("Thank you everyone for joining.",
+                      "Some other words altogether here.") == \
+            "Thank you everyone for joining."
+        assert self.M("Hello there.", "") == "Hello there."
+
+    def test_english_line_queued_with_previous_tail(self):
+        eng = ms.LiveCaptionEngine({"live_captions": {"language": "en",
+                                    "en_punct": False}}, lambda ev: None)
+        eng._finalize_segment("First line of speech here",
+                              np.full(16000, 0.1, dtype=np.float32))
+        eng._finalize_segment("Second line of speech here",
+                              np.full(16000, 0.2, dtype=np.float32))
+        first = eng._refine_queue.get_nowait()
+        second = eng._refine_queue.get_nowait()
+        assert first[3] == "en" and first[1].size == 16000
+        pre = int(ms._CAPTION_REFINE_EN_PREROLL_SECS * ms._CAPTION_SAMPLE_RATE)
+        assert second[3] == "en" and second[1].size == 16000 + pre
+        assert np.allclose(second[1][:pre], 0.1)
+
+    def test_chinese_line_in_english_session_not_refined(self):
+        eng = ms.LiveCaptionEngine({"live_captions": {"language": "en"}},
+                                   lambda ev: None)
+        eng._finalize_segment("我们把流量切到新集群上",
+                              np.zeros(24000, dtype=np.float32))
+        assert eng._refine_queue.qsize() == 0
+
+    def test_worker_emits_merged_text_only_when_changed(self):
+        events = []
+        eng = ms.LiveCaptionEngine({"live_captions": {"language": "en",
+                                    "translate_to": "off"}}, events.append)
+        sv = ms._SenseVoiceRefine.__new__(ms._SenseVoiceRefine)
+        heard = iter(["Albert Camu met natural disasters.",
+                      "Albert Camu met natural disasters."])
+        sv.transcribe = lambda audio: next(heard)
+        langs = []
+        eng._load_refine_backend = lambda lang="zh": langs.append(lang) or sv
+        audio = np.zeros(16000, dtype=np.float32)
+        eng._refine_queue.put((3, audio, "Albert Camus met natural disas.", "en"))
+        eng._refine_queue.put((4, audio, "Albert Camus met natural disasters.", "en"))
+        eng._refine_queue.put(None)
+        eng._refine_worker()
+        refined = [e for e in events if e.get("type") == "refined"]
+        assert refined == [{"type": "refined", "id": 3,
+                            "text": "Albert Camus met natural disasters."}]
+        assert langs == ["en"]          # loaded once, by language
+
+
+class TestSoftCutAndCase:
+    def test_untitle_keeps_names_acronyms_and_first_word(self):
+        proper = set()
+        ms._caption_untitle_en("He points to an era when Marriott argues that", proper)
+        assert "Marriott" in proper
+        out = ms._caption_untitle_en(
+            "Often And Less Well Than They Once Did Marriott Argues On AWS", proper)
+        assert out == "Often and less well than they once did Marriott argues on AWS"
+
+    def test_normal_line_untouched(self):
+        line = "Yeah, Nicola, do you want to go fast"
+        assert ms._caption_untitle_en(line, set()) == line
+
+    def test_continuation_line_not_capitalized(self):
+        assert ms._caption_punctuate_en("often and less well", None,
+                                        cap_first=False) == "often and less well."
+
+    def test_dedup_boundary_is_whole_word_for_latin(self):
+        assert ms._dedup_caption_boundary("we need this", "is good") == "is good"
+        assert ms._dedup_caption_boundary("运维体系那一块", "那一块。对") == "。对"
+        assert ms._dedup_caption_boundary("the AWS EU", "AWS EU server") == " server"
+
+
+
+class TestSoftCut:
+    def _asr(self, results):
+        asr = _sherpa_with(results)
+        asr._soft_cut = True
+        asr._rule3 = 1.0          # cap the line at 1 s of audio
+        finals, partials = [], []
+        asr._emit_final = lambda t, a=None: finals.append(t)
+        asr._emit_partial = lambda t: partials.append(t)
+        return asr, finals, partials
+
+    def test_cap_closes_line_at_word_boundary_without_reset(self):
+        asr, finals, partials = self._asr(
+            ["intent on preserving the exis", "intent on preserving the existing order the panic"])
+        asr._rec.step()
+        asr.accept(np.zeros(16000, dtype=np.float32))     # reaches the 1 s cap
+        assert finals == ["intent on preserving the"]
+        assert asr._rec.resets == 0 and asr.last_cut_forced
+        assert partials[-1] == "exis"
+        asr._rec.step()
+        asr.accept(np.zeros(1600, dtype=np.float32))
+        assert partials[-1] == "existing order the panic"   # nothing lost or repeated
+
+    def test_flush_emits_only_the_unsent_tail(self):
+        asr, finals, _ = self._asr(["one two three", "one two three four five"])
+        asr._rec.step()
+        asr.accept(np.zeros(16000, dtype=np.float32))
+        asr._rec.step()
+        asr.flush()
+        assert finals == ["one two", "three four five"]
+
+    def test_cap_closes_after_a_sentence_end_in_the_second_half(self):
+        """Live 2026-12-13 11:10: continuous reading, every line a cap cut at
+        a word boundary, no line ended a sentence, so the paragraph rule
+        never fired. A sentence end in the line's second half is the cut."""
+        audio = []
+        line = "All of us sang lyrics in unison. In the crowd I was"
+        asr, finals, partials = self._asr([line, line + " dancing wildly."])
+        asr._emit_final = lambda t, a=None: (finals.append(t), audio.append(a))
+        asr._rec.step()
+        asr.accept(np.ones(16000, dtype=np.float32))
+        assert finals == ["All of us sang lyrics in unison."]
+        assert not asr.last_cut_forced and asr.last_cut_sentence
+        assert partials[-1] == "In the crowd I was"
+        # The line keeps its share of the audio; the rest waits for the next.
+        kept = audio[0].size
+        assert 0.5 * 16000 < kept < 0.8 * 16000
+        assert kept + sum(a.size for a in asr._seg_audio) == 16000
+        asr._rec.step()
+        asr.flush()
+        assert finals[-1] == "In the crowd I was dancing wildly."
+
+    def test_sentence_end_in_the_first_half_falls_back_to_word_cut(self):
+        asr, finals, _ = self._asr(
+            ["Yes. we kept on singing every single word of the chorus"])
+        asr._rec.step()
+        asr.accept(np.zeros(16000, dtype=np.float32))
+        assert finals == ["Yes. we kept on singing every single word of the"]
+        assert asr.last_cut_forced and not asr.last_cut_sentence
+
+
+def test_caption_sentence_cut_rules():
+    cut = ms._caption_sentence_cut
+    line = "We met Dr. Smith at the U.S. border and talked. Then we"
+    assert line[:cut(line)] == "We met Dr. Smith at the U.S. border and talked."
+    # The final mark is never the cut (the last word can still change),
+    # and abbreviations / initials are not sentence ends.
+    assert cut("We talked for a while about it all.") == -1
+    assert cut("I spoke with Mr. Brown about the plan Mr. Lee") == -1
+    assert cut("我们今天先讨论预算问题。然后再看") == len("我们今天先讨论预算问题。")
+
+
+def test_english_line_drops_leading_punctuation():
+    events = []
+    eng = ms.LiveCaptionEngine({"live_captions": {"en_punct": False,
+                                "translate_to": "off"}}, events.append)
+    eng._finalize_segment(".. The study strengthens the evidence")
+    eng._finalize_segment(". .")
+    assert [e["text"] for e in events if e.get("type") == "final"] == \
+        ["The study strengthens the evidence"]
+
+
+def test_mixer_aligns_sources_without_inserting_silence():
+    eng = ms.LiveCaptionEngine({"live_captions": {"translate_to": "off"}}, lambda e: None)
+    eng._running = True
+    sr = 16000
+    sig = (np.arange(sr, dtype=np.float32) % 50 + 1) / 1000.0   # never zero
+    out, fed = [], {"mic": 0, "system": 0}
+    for k in range(1, 5):                      # four 0.25 s drains
+        for role, block in (("mic", 160), ("system", 176)):
+            while fed[role] + block <= min(int(k * 0.25 * sr) + 37, sr):
+                c = sig[fed[role]:fed[role] + block] if role == "mic" else np.zeros(block, np.float32)
+                eng.feed(role, c.reshape(-1, 1), sr)
+                fed[role] += block
+        out.append(eng._drain_mixed())
+    x = np.concatenate(out)
+    assert len(x) <= fed["mic"]                   # nothing padded in
+    assert np.all(x != 0)                         # no silence spliced in
+    assert np.allclose(x, sig[:len(x)])           # mic audio intact, in order
+
+
+# ── Diagnostics: paragraph-break reasons and engine timing logs ──
+
+def test_caption_break_reason_names_the_rule():
+    """The pane logs WHY a paragraph opened; the reason must be the same rule
+    `_group_caption_rows` applies (it is the single source of it)."""
+    a = {"src": "One. Two.", "t": 0.0, "speaker": 1}
+    assert ms._caption_break_reason([a], {"src": "x", "t": 1.0, "speaker": 1},
+                                    30, 1600, 8) is None
+    assert ms._caption_break_reason(
+        [a], {"src": "x", "t": 40.0, "speaker": 1}, 30, 1600, 8
+    ).startswith("gap=")
+    assert ms._caption_break_reason(
+        [a], {"src": "x", "t": 1.0, "speaker": 2}, 30, 1600, 8
+    ).startswith("speaker ")
+    # Sentence count is `_caption_paragraphs`' job, not the line grouping's.
+    assert ms._caption_break_reason(
+        [a], {"src": "x", "t": 1.0, "speaker": 1}, 30, 1600, 2) is None
+    # The chars valve counts only text after the last sentence end.
+    long_tail = {"src": "One. " + "x" * 40, "t": 0.0, "speaker": 1}
+    assert ms._caption_break_reason(
+        [long_tail], {"src": "y", "t": 1.0, "speaker": 1}, 30, 20, 8
+    ).startswith("chars=")
+    done = {"src": "x" * 40 + ".", "t": 0.0, "speaker": 1}
+    assert ms._caption_break_reason(
+        [done], {"src": "y", "t": 1.0, "speaker": 1}, 30, 20, 8) is None
+    paras = ms._caption_paragraphs(
+        [{"src": "The first sentence is here. The second one follows it.",
+          "t": 0.0}], 30, 1600, 1)
+    assert paras[0][0] is None and paras[1][0].startswith("full(sent=1")
+    assert ms._caption_break_reason([a], {"src": "x", "t": 1.0},
+                                    0, 1600, 8) == "merge-off"
+
+
+def test_final_is_logged_with_cut_and_paragraph_inputs(monkeypatch):
+    lines = []
+    monkeypatch.setattr(ms, "_log", lambda cat, msg: lines.append((cat, msg)))
+    eng = ms.LiveCaptionEngine({"live_captions": {"refine": False}},
+                               lambda ev: None)
+    eng._finalize_segment("Thank you everyone for joining this call",
+                          np.zeros(32000, dtype=np.float32))
+    finals = [m for c, m in lines if c == "CAPTION" and m.startswith("final ")]
+    assert len(finals) == 1
+    msg = finals[0]
+    assert "seg=1" in msg and "dur=2.0s" in msg and "cut=" in msg
+    assert "sent=" in msg and "ends=" in msg and "busy=none" in msg
+    assert "「Thank you everyone" in msg
+
+
+def test_asr_step_stats_logs_slow_steps_with_busy_workers(monkeypatch):
+    lines = []
+    monkeypatch.setattr(ms, "_log", lambda cat, msg: lines.append((cat, msg)))
+    eng = ms.LiveCaptionEngine({"live_captions": {"refine": False}},
+                               lambda ev: None)
+    eng._mark_busy("refine", True)
+    eng._asr_step_stats(0.05)
+    eng._asr_step_stats(ms._CAPTION_ASR_SLOW_STEP_SECS + 0.2)
+    slow = [m for _, m in lines if m.startswith("asr slow step")]
+    assert len(slow) == 1 and "busy=refine=" in slow[0]
+    eng._mark_busy("refine", False)
+    assert eng._busy_note() == "none"
+    # Summary after 30 s, then the window resets.
+    eng._asr_stats_at -= 31
+    eng._asr_step_stats(0.05)
+    stats = [m for _, m in lines if m.startswith("asr stats")]
+    assert len(stats) == 1 and "steps=3" in stats[0] and "slow=1" in stats[0]
+    assert eng._asr_steps == []
+
+
+def test_asr_step_stats_tolerates_bare_engine():
+    eng = ms.LiveCaptionEngine.__new__(ms.LiveCaptionEngine)
+    eng.backlog_secs = lambda: 0.0
+    eng._asr_step_stats(1.0)          # must not raise
+    assert eng._busy_note() == "none"
+    assert eng._queue_wait("mt", 1) == "?"
+
+
+def test_short_line_without_voice_print_does_not_split_paragraph():
+    """Live 2026-12-13 09:12: a 20 s cap cut left "winter." (0.2 s, below
+    speaker_id.min_secs) as its own line. It opened a paragraph (spk 1 ->
+    None) and the next line opened another (None -> 1)."""
+    rows = [{"id": 4, "src": "during the fall and", "t": 0.0, "speaker": 1},
+            {"id": 5, "src": "winter.", "t": 0.4, "speaker": None,
+             "speaker_pending": False},
+            {"id": 6, "src": "Analyses of clinical trials.", "t": 7.0,
+             "speaker": 1}]
+    assert [len(g) for g in ms._group_caption_rows(rows)] == [3]
+    # A real change after the unknown line still splits.
+    rows[2]["speaker"] = 2
+    assert [len(g) for g in ms._group_caption_rows(rows)] == [2, 1]
+    # A channel change always splits, voice print or not.
+    rows[2].update(speaker=None, role="mic")
+    assert [len(g) for g in ms._group_caption_rows(rows)] == [2, 1]
+
+
+def test_endpoint_mid_sentence_on_preposition_gets_no_period():
+    out = ms._caption_punctuate_en("they can turn into", None, close=True)
+    assert not out.endswith(".")
+
+
+def test_refine_does_not_replace_whole_words_with_different_ones():
+    """Live 2026-12-13 09:21: SenseVoice heard "them three" where the stream
+    had it right ("the misery"); "the" passed as a truncation of "them" and
+    "misery" -> "three" as an ordinary-word substitution."""
+    out = ms._merge_en_refine(
+        "He argued that refusing joy does nothing to cure the misery in the world.",
+        "He argued that refusing joy does nothing to cure them three in the world.")
+    assert "cure the misery in the world" in out
+    # Real truncations and respellings still get fixed.
+    assert ms._merge_en_refine("caused by less expos to natural light.",
+                               "caused by less exposure to natural light."
+                               ) == "caused by less exposure to natural light."
+    assert "maintained" in ms._merge_en_refine(
+        "he mained that if suffering exists", "he maintained that if suffering exists")
+
+
+def test_open_line_drops_model_sentence_end():
+    """A 20 s cap cut continues in the next line; the punctuation model can't
+    see that and closed "…the world's wonders." | "and squeeze…"."""
+    model = lambda t: "we should enjoy the world's wonders."
+    out = ms._caption_punctuate_en("we should enjoy the world's wonders", model,
+                                   close=False)
+    assert not ms._caption_ends_sentence(out)
+    # Closed lines keep it; a mark the recognizer itself produced stays too.
+    assert ms._caption_punctuate_en("we should enjoy the world's wonders",
+                                    model, close=True).endswith(".")
+    assert ms._caption_punctuate_en("we should enjoy the world's wonders.",
+                                    model, close=False).endswith(".")
+
+
+class _OptStream:
+    def __init__(self, v2=True):
+        self.opts = {}
+        if v2:
+            self.set_option = self.opts.__setitem__
+
+
+class _OptRec:
+    def __init__(self, v2=True):
+        self.v2 = v2
+
+    def create_stream(self):
+        return _OptStream(self.v2)
+
+
+def _bare_asr(model_name, lang="", v2=True):
+    asr = ms._SherpaCaptionASR.__new__(ms._SherpaCaptionASR)
+    asr._rec = _OptRec(v2)
+    asr.model_name = model_name
+    asr._stream_lang = lang
+    return asr
+
+
+def test_nemotron35_stream_language_is_auto_unless_pinned():
+    name = "sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-320ms-int8-2026-06-11"
+    assert _bare_asr(name)._new_stream().opts == {}
+    assert _bare_asr(name, "en")._new_stream().opts == {"language": "en"}
+    # Other models never get the option, even when configured.
+    other = "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"
+    assert _bare_asr(other, "en")._new_stream().opts == {}
+
+
+def test_nemotron35_refuses_sherpa_onnx_1x():
+    """1.13.4 loads the 3.5 export but decodes it at 14.8 % WER (3.4 % on
+    2.0.4): fail loudly instead of captioning badly."""
+    name = "sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-320ms-int8-2026-06-11"
+    with pytest.raises(RuntimeError, match="sherpa-onnx >= 2.0"):
+        _bare_asr(name, v2=False)._new_stream()
+    _bare_asr("sherpa-onnx-streaming-paraformer-bilingual-zh-en", v2=False)._new_stream()
+
+
+def test_other_language_session_pipeline_gates():
+    """A French / Japanese session: no English-only repairs, no refine or
+    review, and translation only through HY-MT, pinned to the target."""
+    ja = {"language": "ja", "translate_to": "", "mt_provider": "hymt"}
+    assert ms._caption_translate_to(ja) == "zh"
+    assert ms._caption_mt_active(ja)
+    # Sniffing says "not English" for Japanese and "English" for French —
+    # neither may decide whether the line is translated.
+    assert ms._caption_mt_wanted("今日は会議です", ja)
+    assert ms._caption_mt_wanted("Bonjour à tous", dict(ja, language="fr"))
+    assert not ms._caption_mt_active(dict(ja, mt_provider="marian"))
+    assert not ms._caption_mt_active(dict(ja, translate_to="off"))
+    assert not ms._caption_refine_on(ja)
+    assert ms._caption_refine_on({"language": "en", "refine_engine": "sensevoice"})
+    assert ms._caption_refine_on({"language": "zh"})
+
+
+def test_hymt_target_is_forced_for_other_languages():
+    calls = []
+    mt = ms._HYMTCaptionMT.__new__(ms._HYMTCaptionMT)
+    mt._prompt_tpl = mt._context_tpl = "{dst_lang}|{text}"
+    mt._hotwords = []
+    mt._glossary_max = 12
+    mt._complete = lambda prompt: calls.append(prompt) or "译文"
+    mt.force_to_zh = True
+    mt.translate("Bonjour à tous")
+    mt.force_to_zh = False
+    mt._complete = lambda prompt: calls.append(prompt) or "Hello"
+    mt.translate("今日は会議です")
+    assert calls[0].startswith("中文|") and calls[1].startswith("英文|")
+
+
+def test_engine_pins_mt_direction_by_session_language():
+    eng = ms.LiveCaptionEngine.__new__(ms.LiveCaptionEngine)
+    eng._lc = {"language": "fr", "translate_to": "zh"}
+    eng._mt_split = False
+    eng._mt_unit_cache = __import__("collections").OrderedDict()
+    eng._mt_prev_units = []
+    eng.mt_unit_calls = eng.mt_unit_hits = 0
+
+    class B:
+        force_to_zh = None
+        seen = []
+
+        def translate(self, text):
+            self.seen.append(self.force_to_zh)
+            return "x"
+    b = B()
+    eng._translate_units(b, "Bonjour")
+    eng._lc = {"language": "en", "translate_to": "zh"}
+    eng._translate_units(b, "Hello")
+    assert b.seen == [True, None]
+

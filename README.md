@@ -216,16 +216,16 @@ python meetingscribe.py devices
 python3 meetingscribe.py ui
 ```
 
-The desktop GUI is a PyQt6 + Fluent Widgets app (single window, three views in the left navigation):
+The desktop GUI is a PyQt6 + Fluent Widgets app (single window, four views in the left navigation):
 
 1. **录音 / Recording** — click the big circular mic button to start; click again to stop.
    - **Calendar chip** (above the button, when *calendar linkage* is on): pick today's event before recording. The file is named after the event, and its attendees and linked Notion pages are handed to the notes step, so speakers get real names and the summary gets background. It reads Google Calendar through the `claude` CLI's connectors (falling back to `codex`); turn it on in Settings, which checks the connection first.
    - **Live caption panel** (right column, switch in its header; captions never affect the recording itself):
-     - *Recognition* (`识别` dropdown, switchable mid-recording): English uses NVIDIA Nemotron Speech 0.6B; Chinese uses a streaming Paraformer, and each finished Chinese line is re-decoded in the background by the offline FunASR model.
-     - *Translation* (`翻译` dropdown: 中文 / English / off): HY-MT 1.5 1.8B by default (`live_captions.mt_provider: "hymt"`, local via llama.cpp); `qwen`, `nllb` and opus-mt (`marian`) are alternatives, and opus-mt is the automatic fallback.
+     - *Recognition* (`识别` dropdown, switchable mid-recording): English uses NVIDIA Nemotron Speech 0.6B; Chinese uses a streaming Paraformer, and each finished Chinese line is re-decoded in the background by the offline FunASR model. About 30 more languages (Japanese, Korean, French, German, Spanish…) use the multilingual Nemotron 3.5 and are recognized and translated only (translation needs the HY-MT engine). Which model each language uses is set by `live_captions.asr_models` in `config.jsonc`.
+     - *Translation* (`翻译` dropdown: 中文 / English / off): Hy-MT3 1.8B by default (`live_captions.mt_provider: "hymt"`, local via llama.cpp); opus-mt (`marian`) is the alternative and the automatic fallback.
      - *Speakers*: each line is tagged by voice print as **[Speaker N]** — on both the microphone and the call audio, so colleagues sharing one mic are told apart. Until the voice print lands (~60 ms) the line shows its side, **[Us]** / **[Them]**.
      - *LLM re-check*: every two new lines, the last five (with their translations) go to a full-size LLM that fixes terms using what was said after them. This is the only part that leaves the machine; `live_captions.review.enabled: false` keeps captions fully local.
-     - Models download on first use: ≈ 630 MB (English) or ≈ 230 MB (Chinese) for recognition, ≈ 1.1 GB for HY-MT. The app announces what it is about to download first.
+     - Models download on first use: ≈ 630 MB (English) or ≈ 230 MB (Chinese) for recognition, ≈ 1.35 GB for Hy-MT3. The app announces what it is about to download first.
    - **Pipeline buttons** below the timer act on the latest recording:
      - **Transcribe** — FunASR + LLM polish → `.polish.txt`
      - **Generate meeting notes** → `.meeting.md`
@@ -235,7 +235,8 @@ The desktop GUI is a PyQt6 + Fluent Widgets app (single window, three views in t
 
      When an output already exists, its button turns blue ("Open …") and opens the file.
 2. **历史 / History** — full meeting list with four filter tabs (all / summarized / transcribed / pending), inline detail pane, and the same pipeline buttons (custom goals included) for running or rerunning steps on an old recording. Right-click any row to rename or delete (with confirmation).
-3. **配置 / Settings**
+3. **翻译 / Translate** — paste Chinese or English text and translate it with the same offline model as the live captions (`live_captions.mt_provider`, Hy-MT3 by default); nothing leaves the Mac. Pick *Auto* (each sentence flips to the other language), *To Chinese* or *To English* (sentences already in that language are kept). Line breaks and indentation are preserved; ⌘↩ translates, and the model is shared with the captions, so it loads once.
+4. **配置 / Settings**
    - **Environment** — checks BlackHole, the Multi-Output Device, the `claude` / `codex` CLI and ffmpeg, with a fix for each and a login test for the CLI.
    - **Common settings** — the options people actually change, as dropdowns and switches, saved the moment you change them: which model polishes the transcript and writes the notes, the fallback model, speaker identification in transcripts, the caption translation engine, caption re-check / speaker tags / LLM review, automatic hotword learning, an **Edit hotword list** button, and the exact location of every data file.
    - **Calendar linkage** switch (checks the connection before turning on), the concurrency setting, and — collapsed under **Advanced** — the raw `config.jsonc` editor for everything else, prompts included (`cfg["prompts"]`). Saving from the form only rewrites the changed lines, so comments in `config.jsonc` survive.
@@ -302,7 +303,7 @@ Edit `config.jsonc` in the project directory — for the macOS app, `~/Documents
 | Key | Default | Description |
 |-----|---------|-------------|
 | `mode` | `meeting` | `meeting` / `interview` / `sharing` |
-| `transcribe_provider` | `funasr` | `funasr` (local, default) / `openai` / `gemini` |
+| `transcribe_provider` | `auto` | `auto` (local SenseVoice: GPU on Apple silicon, CPU elsewhere) / `sensevoice_mlx` / `sensevoice` / `funasr` / `openai` / `gemini` |
 | `polish_provider` | `claude` | `claude` / `codex_proxy` / `codex_personal` / `openai` / `gemini` |
 | `meeting_notes_provider` | `claude` | same choices as `polish_provider` |
 | `llm_fallback` | `["claude"]` | Providers tried in order when the main one fails; `[]` = stop at the first failure |
@@ -311,9 +312,9 @@ Edit `config.jsonc` in the project directory — for the macOS app, `~/Documents
 | `hotwords.auto_update` | `true` | Toggle the automatic hotword extraction (schemes A rule-based + B LLM) |
 | `live_captions.language` | `en` | Caption recognition language, `en` / `zh` (the panel's 识别 dropdown writes it) |
 | `live_captions.translate_to` | `zh` | Caption translation target, `zh` / `en` / `off` (the panel's 翻译 dropdown writes it) |
-| `live_captions.mt_provider` | `hymt` | Caption translation engine: `hymt` (HY-MT 1.5 1.8B, a dedicated translation model, ≈ 1.1 GB), `qwen` (Qwen 1.5B — also repairs ASR errors on Chinese lines, but unreliable at translating English), `nllb`, or `marian` (opus-mt, fastest; truncates long lines) |
+| `live_captions.mt_provider` | `hymt` | Caption translation engine: `hymt` (Hy-MT3 1.8B, a dedicated translation model, ≈ 1.35 GB) or `marian` (opus-mt, fastest; truncates long lines) |
 | `live_captions.history_minutes` | `180` | How far back the caption panel can be scrolled (minutes). Retention is by time, so the window holds regardless of speech cadence; `history_max` (12000 rows) is only a memory backstop |
-| `live_captions.speaker_id.enabled` | `true` | Voice-print speaker identification (cam++, ~27 MB auto-download, ~60 ms per line, own thread). Separates individual people by voice, on BOTH channels — several colleagues sharing one microphone in a meeting room are told apart just like the people on the call. Everyone gets a Speaker N; the channel only tints the tag. `threshold` (0.5) trades merging against splitting |
+| `live_captions.speaker_id.enabled` | `true` | Voice-print speaker identification (cam++ via sherpa-onnx, ~28 MB auto-download, ~60 ms per line, own thread; every `recluster_secs` (180) the whole session is regrouped and mislabelled lines are corrected). Separates individual people by voice, on BOTH channels — several colleagues sharing one microphone in a meeting room are told apart just like the people on the call. Everyone gets a Speaker N; the channel only tints the tag. `threshold` (0.5) trades merging against splitting |
 | `live_captions.review.enabled` | `true` | Rolling LLM re-check: every `trigger_lines` (2) new lines, the last `window_lines` (5), with their translations, go to a full-size LLM (`review.provider`, empty = `polish_provider`) — the only pass that can fix a term from what was said after it. Costs one LLM call per batch while recording |
 
 **FunASR models (configured in `stt.funasr`):**
@@ -323,7 +324,7 @@ Edit `config.jsonc` in the project directory — for the macOS app, `~/Documents
 | `model` | `paraformer-zh` | ASR model — downloaded automatically on first run (≈ 950 MB; ≈ 2 GB together with the VAD and punctuation models) |
 | `vad_model` | `fsmn-vad` | Voice activity detection — enables long-audio support |
 | `punc_model` | `ct-punc` | Punctuation restoration |
-| `spk_model` | `""` | Speaker diarization; `"cam++"` turns it on and transcript lines become `[12.3s] [说话人1] …`, which the polish + notes steps carry through to the summary. **Cost:** speaker ids are only consistent within a single pass, so enabling this disables chunked parallel transcription — a long recording runs single-pass and takes roughly `workers`× longer |
+| `spk_model` | `""` | Speaker diarization; `"cam++"` turns it on and transcript lines become `[12.3s] [说话人1] …`, which the polish + notes steps carry through to the summary (with real names where the calendar attendees allow). With SenseVoice (the default engine) it costs about a minute per meeting (cam++ voice prints, ~28 MB, clustered over the whole meeting; tune with `stt.sensevoice.diarize_threshold` 0.3 / `diarize_max_speakers` 10). **With FunASR:** speaker ids are only consistent within a single pass, so a long recording runs single-pass and takes roughly `workers`× longer |
 | `hotword` | `""` | Domain-specific terms (space-separated) to improve accuracy |
 | `chunk_secs` | `300` | Split audio into chunks of this length (seconds) for parallel transcription; `0` = always serial. Ignored when `spk_model` is set |
 | `workers` | `0` | Parallel FunASR instances; `0` = auto (`max(6, cpu_count / 2)`); memory scales with this value |
@@ -580,16 +581,16 @@ python meetingscribe.py devices
 python3 meetingscribe.py ui
 ```
 
-桌面界面基于 PyQt6 + Fluent Widgets，单窗口三个视图（左侧导航切换）：
+桌面界面基于 PyQt6 + Fluent Widgets，单窗口四个视图（左侧导航切换）：
 
 1. **录音** — 点中间的大麦克风按钮开始录音，再点一次停止。
    - **日程条**（录音按钮上方，开启「日程关联」后显示）：录音前选中今天的某个日程。录音文件会以日程标题命名，参会人和日程里链接的 Notion 页面会交给纪要环节，用来给说话人对上真实姓名、给纪要补充背景。日程通过 `claude` 命令行的连接器读取 Google 日历（失败时改用 `codex`）；在「配置」里开启，开启时会先检查连接是否可用。
    - **实时字幕面板**（右侧整列，标题旁的开关控制开关；字幕出任何问题都不影响录音本身）：
-     - *识别*（「识别」下拉框，录音中也能切换）：英文用 NVIDIA Nemotron Speech 0.6B；中文用流式 Paraformer，每条定稿的中文字幕还会在后台用离线 FunASR 模型重新识别一遍。
-     - *翻译*（「翻译」下拉框：中文 / English / 不翻译）：默认用 HY-MT 1.5 1.8B（`live_captions.mt_provider: "hymt"`，通过 llama.cpp 在本地运行）；也可以改用 `qwen`、`nllb` 或 opus-mt（`marian`），HY-MT 加载失败时自动退回 opus-mt。
+     - *识别*（「识别」下拉框，录音中也能切换）：英文用 NVIDIA Nemotron Speech 0.6B；中文用流式 Paraformer，每条定稿的中文字幕还会在后台用离线 FunASR 模型重新识别一遍。另外约 30 种语言（日语、韩语、法语、德语、西班牙语等）用多语言的 Nemotron 3.5，只做识别和翻译（翻译需选 HY-MT 引擎）。每种语言用哪个模型，在 `config.jsonc` 的 `live_captions.asr_models` 里配置。
+     - *翻译*（「翻译」下拉框：中文 / English / 不翻译）：默认用 Hy-MT3 1.8B（`live_captions.mt_provider: "hymt"`，通过 llama.cpp 在本地运行）；也可以改用 opus-mt（`marian`），Hy-MT 加载失败时也会自动退回 opus-mt。
      - *说话人*：每条字幕按声纹标成 **[说话人N]**，麦克风和会议对方一视同仁，会议室里共用一支麦克风的同事也能分开；声纹结果出来之前（约 60 毫秒）先显示 **[我方]** / **[对方]**。
      - *大模型复核*：每新增两条字幕，就把最近五条连同译文交给大模型，借助后文修正前文里听错的术语。这是字幕里唯一需要联网调用大模型的部分；设 `live_captions.review.enabled: false` 可以让字幕完全在本地运行。
-     - 模型在首次使用时下载：识别模型英文约 630 MB、中文约 230 MB，HY-MT 约 1.1 GB；下载前 app 会先提示。
+     - 模型在首次使用时下载：识别模型英文约 630 MB、中文约 230 MB，Hy-MT3 约 1.35 GB；下载前 app 会先提示。
    - **流水线按钮**（计时器下方，作用于最近一次录音）：
      - **语音转文字** — FunASR 转写 + 大模型校对 → `.polish.txt`
      - **生成会议纪要** → `.meeting.md`
@@ -599,7 +600,8 @@ python3 meetingscribe.py ui
 
      对应输出文件已经存在时，按钮会变成蓝色的「打开 X」，点击直接打开文件。
 2. **历史** — 完整会议列表，四个筛选 tab（全部 / 已总结 / 已录音转文字 / 待处理），右侧详情面板，以及同样的一组流水线按钮（含自定义目标），可以对旧录音生成或重新生成。任一会议右键可以重命名或删除（带二次确认）。
-3. **配置**
+3. **翻译** — 粘贴中文或英文，用和实时字幕同一个离线模型翻译（`live_captions.mt_provider`，默认 Hy-MT3），文字不会离开本机。可选「自动」（每句译成另一种语言）、「译成中文」或「译成英文」（已经是目标语言的句子原样保留）。保留换行和缩进；⌘↩ 开始翻译；模型和字幕共用，只加载一次。
+4. **配置**
    - **运行环境** — 检查 BlackHole、多输出设备、`claude` / `codex` 命令行和 ffmpeg，每项给出处理方法，命令行可以一键测试是否已登录。
    - **常用设置** — 常改的选项都做成了下拉框和开关，改完立即保存：校对和生成纪要用哪个模型、备选模型、转写是否区分说话人、字幕翻译引擎、字幕二次识别 / 说话人标注 / 大模型复核、自动积累热词，还有「编辑热词表」按钮和各个数据文件的具体位置。
    - **日程关联**开关（开启前先检查连接）、并发数设置，以及收在「高级」里的 `config.jsonc` 原文编辑器，用来改其余配置（包括 `cfg["prompts"]` 里的 prompt）。在表单里改设置只会改动对应的那一行，`config.jsonc` 里的注释都会保留。
@@ -660,7 +662,7 @@ python3 meetingscribe.py hotwords --show   # 查看当前热词列表
 | 配置项 | 默认值 | 说明 |
 |--------|--------|------|
 | `mode` | `meeting` | 默认模式：`meeting`（会议）/ `interview`（面试）/ `sharing`（分享） |
-| `transcribe_provider` | `funasr` | 转写引擎：`funasr`（本地，默认）/ `openai` / `gemini` |
+| `transcribe_provider` | `auto` | 转写引擎：`auto`（默认，本地 SenseVoice：Apple 芯片用 GPU，其他用 CPU）/ `sensevoice_mlx` / `sensevoice` / `funasr` / `openai` / `gemini` |
 | `polish_provider` | `claude` | 校对模型：`claude` / `codex_proxy` / `codex_personal` / `openai` / `gemini` |
 | `meeting_notes_provider` | `claude` | 纪要模型，可选值同 `polish_provider` |
 | `llm_fallback` | `["claude"]` | 主模型失败时依次尝试的备选；`[]` 表示失败即停止 |
@@ -669,9 +671,9 @@ python3 meetingscribe.py hotwords --show   # 查看当前热词列表
 | `hotwords.auto_update` | `true` | 热词自动提取总开关（方案 A 规则 + 方案 B LLM） |
 | `live_captions.language` | `en` | 字幕识别语言，`en` / `zh`（字幕面板的「识别」下拉框会写这里） |
 | `live_captions.translate_to` | `zh` | 字幕翻译目标，`zh` / `en` / `off`（字幕面板的「翻译」下拉框会写这里） |
-| `live_captions.mt_provider` | `hymt` | 字幕翻译引擎：`hymt`（HY-MT 1.5 1.8B，专门的翻译模型，约 1.1 GB）、`qwen`（Qwen 1.5B，能顺带纠正中文识别错误，但翻英文不可靠）、`nllb`，或 `marian`（opus-mt，最快，长句会被截断） |
+| `live_captions.mt_provider` | `hymt` | 字幕翻译引擎：`hymt`（Hy-MT3 1.8B，专门的翻译模型，约 1.35 GB） 或 `marian`（opus-mt，最快，长句会被截断） |
 | `live_captions.history_minutes` | `180` | 字幕面板可回看的时长（分钟）。按时间保留，与语速无关；`history_max`（12000 行）只是内存兜底 |
-| `live_captions.speaker_id.enabled` | `true` | 声纹说话人识别（cam++，约 27MB 自动下载，每行约 60ms，独立线程）。两个声道一视同仁地按声纹区分人——会议室里几个人共用一支麦克风也能分开，所有人统一编号为 说话人1 / 说话人2 …，声道只决定标签颜色。`threshold`（0.5）在「并成同一个人」和「拆成多个人」之间取舍 |
+| `live_captions.speaker_id.enabled` | `true` | 声纹说话人识别（cam++ sherpa-onnx 版，约 28MB 自动下载，每行约 60ms，独立线程；每 `recluster_secs`（180 秒）按整场声纹重新归类一次，改正前面分错的标签）。两个声道一视同仁地按声纹区分人——会议室里几个人共用一支麦克风也能分开，所有人统一编号为 说话人1 / 说话人2 …，声道只决定标签颜色。`threshold`（0.5）在「并成同一个人」和「拆成多个人」之间取舍 |
 | `live_captions.review.enabled` | `true` | 滚动复核：每新增 `trigger_lines`（2）条，就把最近 `window_lines`（5）条字幕连同译文交给大模型（`review.provider`，留空则用 `polish_provider`）——这是唯一能「用后文修正前文」的一层。代价是录音期间每批一次 LLM 调用 |
 
 **FunASR 配置项（`stt.funasr` 下）：**
@@ -681,7 +683,7 @@ python3 meetingscribe.py hotwords --show   # 查看当前热词列表
 | `model` | `paraformer-zh` | ASR 模型，首次运行自动下载（约 950 MB；连同断句、标点模型共约 2 GB） |
 | `vad_model` | `fsmn-vad` | 语音活动检测，支持长音频分句 |
 | `punc_model` | `ct-punc` | 标点恢复模型 |
-| `spk_model` | `""` | 说话人区分（声纹聚类）；填 `"cam++"` 开启后转写行变成 `[12.3s] [说话人1] …`，校对与纪要环节会把发言人区分带进总结。**代价**：说话人编号只在单次推理内一致，因此开启后放弃分块并发、单趟转写，长录音耗时约为原来的 `workers` 倍 |
+| `spk_model` | `""` | 说话人区分（声纹聚类）；填 `"cam++"` 开启后转写行变成 `[12.3s] [说话人1] …`，校对与纪要环节会把发言人区分带进总结，并按日程参会人把编号换成真名。默认引擎 SenseVoice 下每场多花约 1 分钟（cam++ 声纹约 28MB，整场聚类；可调 `stt.sensevoice.diarize_threshold` 0.3 / `diarize_max_speakers` 10）。**用 FunASR 时**：说话人编号只在单次推理内一致，长录音单趟转写，耗时约为原来的 `workers` 倍 |
 | `hotword` | `""` | 热词（空格分隔），提升领域专有词识别率 |
 | `chunk_secs` | `300` | 超过此时长自动分块并发转写（秒），`0` = 始终串行；设置了 `spk_model` 时此项被忽略 |
 | `workers` | `0` | 并发实例数，`0` = 自动（`max(6, CPU核数/2)`），内存随之线性增长 |

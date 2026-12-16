@@ -56,9 +56,9 @@ class TestCandidates:
         assert out == ["黄河"]
 
     def test_email_login_fragments_dropped(self):
-        """`he.huang@…` would yield the common syllables "he" and "huang",
+        """`jane.doe@…` would yield the common syllables "jane" and "doe",
         which bias real speech. Display names are capitalised; logins aren't."""
-        assert ms._notion_hotword_candidates(["he.huang@aftership.com"], []) == []
+        assert ms._notion_hotword_candidates(["jane.doe@example.com"], []) == []
 
     def test_titles_are_mined_not_taken_verbatim(self):
         titles = ["2026 Q3 运维体系规划", "Acme 推理迁移方案",

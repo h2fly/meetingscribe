@@ -8,6 +8,20 @@
   // Polish worker concurrency (chunks called against the LLM in
   // parallel); 0 = auto (max(4, cpu_count/2)).
   "polish_max_workers": 3,
+  // Polish concurrency when every chunk is ready at once: speaker labels on
+  // (stt.funasr.spk_model — chunks reach polish only after the whole meeting
+  // is transcribed), or re-polishing an existing .raw.txt. Measured on a
+  // 147-min meeting: 26 chunks at 3 workers = 9 rounds, 254 s; a 132-min
+  // meeting's 25 chunks: 6 workers 138.6 s, 10 workers 83.8 s. Each extra
+  // worker is one more `claude -p` process (~150 MB). Never lowers
+  // polish_max_workers.
+  "polish_burst_workers": 10,
+  // true = start the notes step from the RAW transcript the moment
+  // transcription ends, concurrently with polish (147-min meeting: 267 s →
+  // 128 s from end of STT to done). Off by default: polish is what maps
+  // [说话人N] onto attendee names, so raw-sourced notes measured fewer action
+  // items and named owners (132-min meeting: 7–9 vs 11 items).
+  "notes_overlap_polish": false,
 
   // ── Pipeline mode ───────────────────────────────────────────────────────────
   // meeting (default, meeting minutes) | interview (interview summary)
@@ -15,8 +29,11 @@
   "mode": "meeting",
 
   // ── Per-stage providers ─────────────────────────────────────────────────────
-  // Speech-to-text: funasr (local, default) | openai | gemini
-  "transcribe_provider": "funasr",
+  // Speech-to-text: auto (default) | sensevoice_mlx | sensevoice | funasr | openai | gemini
+  // auto = local SenseVoice: on the GPU (MLX) on Apple silicon, on the CPU
+  // elsewhere. Speaker labels (stt.funasr.spk_model) work on SenseVoice too:
+  // cam++ voice prints per line, clustered over the whole meeting.
+  "transcribe_provider": "auto",
   // Transcript polish: codex_proxy | claude | openai | gemini
   "polish_provider": "claude",
   // Meeting notes / interview summary / sharing summary: codex_proxy | claude | openai | gemini
@@ -32,48 +49,74 @@
   "live_captions": {
     // Default state of the caption switch in the recording view.
     "enabled": false,
-    // Main spoken language of the meeting; picks the streaming ASR model.
-    //   "en" = NVIDIA Nemotron Speech Streaming EN 0.6B (sherpa-onnx int8,
-    //          ~440 MB one-time download). English-first, emits real casing
-    //          and punctuation.
-    //   "zh" = sherpa-onnx streaming zipformer bilingual zh-en (2023) plus
-    //          the FunASR refine pass below. Use it for Chinese meetings.
-    // Translation runs after either one (see mt_provider below).
+    // Main spoken language of the meeting (the caption panel's 识别
+    // dropdown, switchable mid-recording); "asr_models" below picks the
+    // streaming model for it. "en" and "zh" get the full pipeline
+    // (punctuation, refine, review). The other languages Nemotron 3.5
+    // recognizes — ja ko fr de es pt it ru ar hi th vi nl pl tr uk sv da nb
+    // fi cs el he hu ro bg hr sk sl et lv lt — are recognized and translated
+    // only, and translated only when mt_provider is "hymt".
     "language": "zh",
     // Translation target: "zh" / "en" / "off". Set from the caption panel's
     // dropdown and remembered. Nothing is translated when it is "off" or the
     // same as "language" (the MT model is not even loaded then); in a "zh"
     // session, lines the bilingual model already emits in the target
-    // language are skipped. Empty = the other language.
+    // language are skipped. Empty = English for a "zh" meeting, Chinese for
+    // any other.
     "translate_to": "off",
-    // Encoder chunk for "en": 80 / 160 / 560 / 1120 ms. Each is its own
-    // export (the chunk is baked into the ONNX graph). A bigger chunk is more
-    // accurate but the words appear later. NVIDIA's WER figures:
-    // 8.43 / 7.67 / 7.07 / 6.93 %.
-    "en_chunk_ms": 560,
-    // Streaming model for "zh". Measured on four real built-in-mic
-    // recordings (char error rate test/meeting/book/zh-en mixed):
-    //   "paraformer"            (default) zh+en, 17/27/19/32 %. Few stutters
-    //                           and keeps English terms (owner, mysql, api).
-    //   "zipformer-2025"        Chinese-only, 21/39/13/34 %. Best on pure
-    //                           Chinese, but English words mostly vanish.
-    //   "zipformer-2025-xlarge" Chinese-only, 6/44/13/30 %, ~3x the CPU.
-    //   "zipformer-2023"        the old bilingual model, 31/88/96/69 %;
-    //                           stutters on room audio (「点点点点点」).
-    // Downloaded on first use. No streaming model gets hotword biasing
-    // (measured: it made recognition worse); terms are fixed by refine,
-    // the MT glossary and the review pass.
-    "zh_model": "paraformer",
+    // Streaming model per meeting language, downloaded on first use. Keys
+    // are language codes; "other" covers every language without its own key,
+    // and you can add one, e.g. "ja": "nemotron-3.5-560ms". Model names:
+    //   "nemotron-en-80ms" / "-160ms" / "-560ms" / "-1120ms"
+    //       English-only Nemotron Speech EN 0.6B (~630 MB).
+    //   "nemotron-3.5-80ms" / "-160ms" / "-320ms" / "-560ms" / "-1120ms"
+    //       multilingual Nemotron 3.5 ASR 0.6B (~650 MB, sherpa-onnx >= 2.0).
+    //   "paraformer"            streaming Paraformer zh+en (~230 MB).
+    //   "zipformer-2025" / "zipformer-2025-xlarge"  Chinese-only; English
+    //                           words mostly vanish. "zipformer-2023": the old
+    //                           bilingual model, stutters on room audio.
+    // The chunk (ms) is baked into each export: smaller = words a little
+    // earlier and more CPU (160 ms costs ~2.5x of 560 ms). Measured:
+    //   English, 2.5-min clip, WER through the full caption pipeline:
+    //     nemotron-en-560ms 1.4 %; nemotron-3.5 560 / 320 / 160 ms
+    //     2.6 / 2.3 / 2.8 %; words reached the screen within 0.15 s.
+    //   Chinese, four built-in-mic recordings, CER test/meeting/book/mixed:
+    //     paraformer 17/27/19/32 %, zipformer-2025 21/39/13/34 %,
+    //     zipformer-2025-xlarge 6/44/13/30 % (~3x CPU),
+    //     zipformer-2023 31/88/96/69 %.
+    // No streaming model gets hotword biasing (measured: it made recognition
+    // worse); terms are fixed by refine, the MT glossary and the review pass.
+    "asr_models": {
+      "en": "nemotron-en-560ms",
+      "zh": "paraformer",
+      "other": "nemotron-3.5-320ms"
+    },
+    // Language of a nemotron-3.5 stream: "" = auto-detect (default; on
+    // English it measured slightly more accurate than pinning "en"),
+    // "session" = pin it to "language", or a code such as "ja" / "fr".
+    // A pin is strong: "ja" on English audio decoded nothing. Other models
+    // ignore it.
+    "nemotron_language": "",
     // Empty = auto-download the model for "language" on first use into
     // ~/Documents/meetingscribe/models/. A path here overrides "language".
     "asr_model_dir": "",
     "mt_zh_en": "Helsinki-NLP/opus-mt-zh-en",
     "mt_en_zh": "Helsinki-NLP/opus-mt-en-zh",
-    // Second pass: after a line finalizes, re-decode its audio with the
-    // offline FunASR stack in the background and replace the caption
-    // (fixes the streaming model's typos; costs extra RAM/CPU). Skipped for
-    // English-dominant lines — that stack is a Chinese model.
+    // Second pass: after a line finalizes, re-decode its audio with an
+    // offline model in the background and replace the caption (fixes the
+    // streaming model's typos; costs extra RAM/CPU). English lines are
+    // refined only with "sensevoice", and merged word by word rather than
+    // replaced: truncated words get completed ("disas" -> "disasters"),
+    // names, acronyms and hotwords keep the streaming spelling. Measured on
+    // a 60 s English clip at 8 chunk alignments: WER 6.0 % -> 2.2 %.
     "refine": true,
+    // Model for that second pass: "sensevoice" (default; sherpa-onnx
+    // SenseVoice-Small int8, ~230 MB, punctuates, no PyTorch — measured on a
+    // Chinese meeting: load 0.5 s, +0.45 GB RAM, 0.13 s a line) or "funasr"
+    // (paraformer-zh + ct-punc: load 36 s, +2.3 GB, 1.6 s a line, but it
+    // takes hotwords). Captions only; post-meeting transcription keeps FunASR.
+    "refine_engine": "sensevoice",
+    "sensevoice_threads": 2,
     // Max segments queued for that second pass (~1.0-1.4 s each). When
     // speech outruns the re-decoder the extra segments are skipped —
     // a correction that lands 30 s late is worse than none. Every skip
@@ -81,9 +124,15 @@
     // duration and whether the text actually changed, so you can tell
     // whether refine earns its cost.
     "refine_max_backlog": 3,
-    // Minimum refresh interval (ms) for the in-flight gray caption line;
-    // raise it for a calmer display, lower it for snappier partials.
-    "partial_interval_ms": 500,
+    // Minimum refresh interval (ms) for the in-flight gray caption line.
+    // Measured on a 150 s English replay: 500 -> 200 ms cut the word-to-screen
+    // delay from 0.53 to 0.36 s (P90 0.99 -> 0.69 s) at the same number of
+    // translation calls; the pane no longer jumps at this rate.
+    "partial_interval_ms": 200,
+    // Punctuate finalized English lines (sherpa-onnx online-punct-en, ~30 MB,
+    // downloaded on first use; ~7 ms a line). The English streaming model
+    // hardly punctuates conversation; Chinese lines get theirs from refine.
+    "en_punct": true,
     // Live translation of the in-flight line. Translating every partial
     // change spent 90 % of the MT work (measured: 122 calls / 52 s of
     // model time vs 9 calls / 5.6 s for the finalized lines in 2 minutes
@@ -99,7 +148,7 @@
     "partial_mt_min_interval_ms": 2500,
     "partial_mt_min_chars": 40,
     // Minutes of idleness after a recording before the cached llama.cpp
-    // translation model (HY-MT / Qwen) is released: ~1.2 GB back, reloaded
+    // translation model (Hy-MT) is released: ~1.4 GB back, reloaded
     // in under a second by the next recording. The recognizer and refine's
     // paraformer stay cached on purpose — measured, the recognizer returns
     // almost no memory when released and refine takes 27 s to reload.
@@ -148,10 +197,13 @@
     //  30000 ms                     100% / 98%
     // 0 = no merging at all (one paragraph per recognised line).
     "merge_gap_ms": 30000,
-    // Hard cap on one paragraph's source length. Without it a long monologue
-    // becomes one unbounded paragraph, which hurts readability and makes every
-    // appended line re-render an ever-growing block.
-    "merge_max_chars": 800,
+    // One speaker talking for long: a paragraph holds at most this many
+    // sentences, then the next one starts — always at a sentence end, never
+    // mid-sentence. 0 = no sentence limit.
+    "paragraph_max_sentences": 8,
+    // Cap on one paragraph's source length; also closed at a sentence end
+    // (forced at twice this when the text has no punctuation at all).
+    "merge_max_chars": 1600,
     // How far back the caption panel can be scrolled, in minutes. Retention
     // is by TIME so the guarantee holds regardless of speech cadence (a row
     // count would cover 3 hours of a slow meeting but only 1.5 of a fast
@@ -189,10 +241,12 @@
     // model see that 「拆特ops」 three lines back and 「ChatOps」 now are the
     // same term. Corrections arrive as the usual refined / translation
     // events, so lines you already read get rewritten in place.
-    // Cost: one LLM call per interval while recording. Set enabled=false to
-    // keep captions purely local.
+    // Cost: one LLM call per interval while recording. Off by default: a
+    // call takes 18-40 s, so it rewrote lines read 30-60 s earlier and the
+    // pane jumped under the reader. Live captions now only correct the line
+    // in progress, as Google Meet does.
     "review": {
-      "enabled": true,
+      "enabled": false,
       // Every rewrite is written to the daily log as
       //   [CAPTION] review seg=N src: 「before」 → 「after」
       //   [CAPTION] review seg=N dst: 「before」 → 「after」
@@ -261,7 +315,7 @@
     // timbre, not language, so it separates speakers in English meetings too.
     "speaker_id": {
       "enabled": true,
-      // iic/speech_campplus_sv_zh-cn_16k-common, ~27 MB, auto-downloaded.
+      // 3D-Speaker cam++ (sherpa-onnx export, no torch), ~28 MB, auto-downloaded.
       "model": "cam++",
       // Cosine similarity for "same speaker". Lower = more merging (two
       // people may share a label), higher = more splitting (one person may
@@ -288,16 +342,9 @@
       // Queue cap; excess segments keep their channel-based label.
       "max_backlog": 3
     },
-    // Only consulted when mt_provider = "nllb".
-    "nllb": {
-      "mt_model": "facebook/nllb-200-distilled-600M",
-      // Dynamic int8 quantization: 2-4x faster on CPU with negligible
-      // quality loss. Disable if translations look degraded.
-      "mt_int8": true
-    },
     // Caption translation engine.
-    //   hymt    = Tencent HY-MT1.5-1.8B, a dedicated translation model (GGUF
-    //             via llama.cpp, ~1.1 GB auto-download, block "hymt" below).
+    //   hymt    = Tencent Hy-MT3-1.8B, a dedicated translation model (GGUF
+    //             via llama.cpp, ~1.35 GB auto-download, block "hymt" below).
     //             Recommended, especially for English meetings. Measured on
     //             the same 5-minute English support call (Nemotron ASR):
     //             opus-mt cut the translation off midway on long lines
@@ -306,79 +353,34 @@
     //             fluently, at 1.14 s/line vs 0.94 s (max ~2.5 s).
     //             Falls back to marian if llama-cpp-python / the model is
     //             missing.
-    //   qwen    = local Qwen small model via llama.cpp (GGUF, auto-downloaded,
-    //             ~1 GB). Hotwords from stt.funasr.hotword that appear in a
-    //             caption line are injected as a keep-verbatim glossary, so
-    //             domain terms survive translation. Falls back to "default"
-    //             automatically when llama-cpp-python isn't installed.
-    //   marian  = opus-mt Marian (default, fastest: 120-150 ms/line).
-    //   nllb    = NLLB-600M (760-1200 ms/line).
-    //             Measured on real meeting lines, the two trade wins on
-    //             domain terminology: NLLB kept "PoC" and translated
-    //             "parcels" correctly where opus-mt produced 「钻石交易市场」
-    //             and 「土地」; opus-mt kept "RFP" where NLLB dropped a
-    //             letter. Try both on your own audio.
+    //   marian  = opus-mt Marian (fastest: 120-150 ms/line, but the weakest).
     //   default = same as marian.
-    // NOTE on qwen for English-source meetings: measured on 4 real English
-    // caption lines, the 1.5B model returned the corrected ENGLISH as its
-    // "translation" in 3 of 4 — it corrects well but does not reliably
-    // translate en->zh at this size. Prefer marian/nllb for English audio.
+    // qwen / nllb were removed in 2026-12 (Hy-MT3 beat both on real
+    // meetings); a config still naming one is read as hymt.
     "mt_provider": "hymt",
     // Translate a line sentence by sentence (split on . ? ! 。 ？ ！) and cache
     // each finished sentence: while a line is still being spoken only its
     // unfinished tail is re-translated, and the final reuses what the
     // partials already translated. Also keeps every model call short —
-    // opus-mt silently truncates long lines. marian / nllb / hymt only (the
-    // qwen correction path needs the whole line).
+    // opus-mt silently truncates long lines.
     // Measured gain is small: on a conversational English call Nemotron
     // emits little sentence punctuation (run-on speech), so most lines are a
     // single unit — 6 cache hits in 5 minutes, P90 final->translation
     // 3.0 s -> 2.6 s, median unchanged. Harmless, and it pays off on
     // well-punctuated speech.
     "mt_sentence_split": true,
-    "qwen": {
-      "model_repo": "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
-      "model_file": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
-      // Local GGUF path; empty = auto-download model_repo/model_file into
-      // ~/Documents/meetingscribe/models/ on first use.
-      "model_path": "",
-      "n_ctx": 2048,
-      // llama.cpp thread count; 0 = auto.
-      "threads": 0,
-      // GPU offload layers: -1 = all (Metal on Apple Silicon — measured
-      // ~170x less CPU and 4x faster per line; auto-falls-back to CPU
-      // when no GPU). 0 = force CPU-only.
-      "n_gpu_layers": -1,
-      // Finalized lines use the combined correction+translation call
-      // (prompts.caption_fix_mt): fixes homophones / broken English words
-      // using recent context + the hotword list, and the corrected text
-      // replaces the caption line. false = translate only.
-      "correct": true,
-      // GBNF grammar: llama.cpp enforces the two-line 修正/翻译 contract at
-      // decode time, which structurally prevents the 1.5B model from leaking
-      // prompt text or looping forever. With the grammar on, the zero-shot
-      // prompt (prompts.caption_fix_mt_strict) is used instead of the
-      // few-shot one — the example is what the model copies from. Older
-      // llama-cpp-python builds without bounded repetition fall back to
-      // prompts.caption_fix_mt automatically (logged under [CAPTION]).
-      // Costs ~0.6 s per finalized line (measured 1.22 -> 1.80 s on M2
-      // Metal); set false to trade the format guarantee back for speed.
-      // Partial (in-flight) lines are never grammar-constrained.
-      "grammar": true,
-      // Only hotwords this line plausibly contains are injected as a
-      // glossary — literal hits plus fuzzy near-misses (拆特ops -> ChatOps),
-      // at most this many. Dumping all ~100 hotwords into every prompt is
-      // what made the model apply unrelated terms.
-      "glossary_max": 12
-    },
-    // Only consulted when mt_provider = "hymt": Tencent HY-MT1.5-1.8B, a
-    // dedicated translation model (GGUF via llama.cpp, ~1.1 GB auto-download).
+    // Only consulted when mt_provider = "hymt": Tencent Hy-MT3-1.8B, a
+    // dedicated translation model (GGUF via llama.cpp, ~1.35 GB auto-download).
+    // Measured 2026-12 on an M2 with 50 real lines from two meetings: clear
+    // errors (dropped, invented or reversed meaning) fell from ~21 with
+    // HY-MT1.5-1.8B to ~4, at about the same speed. To go back, set
+    // tencent/HY-MT1.5-1.8B-GGUF / HY-MT1.5-1.8B-Q4_K_M.gguf below.
     // Translate-only (no ASR correction). Hotwords found in a line are passed
     // through the model card's terminology block so they stay verbatim.
-    // License: Tencent HY Community License (not valid in the EU/UK/KR).
+    // License: Apache-2.0 (HY-MT1.5 was under the Tencent HY Community License).
     "hymt": {
-      "model_repo": "tencent/HY-MT1.5-1.8B-GGUF",
-      "model_file": "HY-MT1.5-1.8B-Q4_K_M.gguf",
+      "model_repo": "tencent/Hy-MT3-1.8B-GGUF",
+      "model_file": "Hy-MT3-1.8B-Q4_K_M.gguf",
       // Local GGUF path; empty = auto-download into ~/Documents/meetingscribe/models/.
       "model_path": "",
       "n_ctx": 2048,
@@ -496,10 +498,12 @@
       "punc_model": "ct-punc",
       // Speaker diarization (voice-print clustering). Empty = off.
       // "cam++" = on: transcript lines become [12.3s] [说话人1] … and the
-      // polish / notes prompts keep the speaker attribution.
-      // COST: speaker ids are only consistent within one generate() call, so
-      // turning this on disables chunked parallel transcription — a long
-      // recording runs single-pass and takes roughly `workers` times longer.
+      // polish / notes prompts keep the speaker attribution (and put real
+      // names on the numbers using the calendar attendees). This switch is
+      // used by EVERY local engine: SenseVoice extracts a cam++ print per line
+      // and clusters the whole meeting (tuning: stt.sensevoice.diarize_*).
+      // COST with FunASR only: speaker ids are only consistent within one
+      // generate() call, so FunASR runs single-pass (roughly `workers`× slower).
       "spk_model": "",
       // Hotwords (space-separated); boosts recognition of proper nouns
       // (e.g. "sandbox API网关 AI agent Kong GKE"). Shared by batch
@@ -573,7 +577,17 @@
       "type": "claude-cli",
       // Optional: pin a specific claude-cli model
       // (empty string = use the CLI's own default).
-      "model": ""
+      "model": "",
+      // true = run `claude -p` as a plain text call, not a Claude Code agent
+      // session: no user/project settings (hooks, plugins), no MCP servers,
+      // no tools, an empty working directory, and prompts.llm_system as the
+      // system prompt. Measured on 6 real polish chunks (same model and
+      // effort): 80.6 s → 41.3 s per round, input ~49k → ~9k tokens per
+      // call. It also keeps meeting text out of your Claude Code hooks.
+      "isolated": true,
+      // Thinking effort (`--effort`): low / medium / high / xhigh / max,
+      // "" = CLI default. Same chunks: high 41.3 s, medium 34.2 s, low 18.2 s.
+      "effort": "high"
     },
     "codex_proxy": {
       // The local Codex CLI (`codex -p proxy exec`), using the proxy profile
@@ -664,10 +678,8 @@
   //                 after notes generation (Scheme B of the hotword
   //                 automation; results merge into stt.funasr.hotword).
   //                 **Mode-independent.**
-  //   • caption_mt — live-caption translation prompt for the Qwen backend
-  //                 (live_captions.mt_provider = "qwen"). **Mode-independent.**
-  //   • caption_fix_mt — live-caption ASR-correction + translation combo
-  //                 prompt (Qwen backend, finalized lines only).
+  //   • caption_mt_hymt / caption_mt_hymt_context — live-caption
+  //                 translation prompts for the Hy-MT backend.
   //                 **Mode-independent.**
   //   • meeting   → notes_zh / notes_en — meeting minutes (Chinese / English)
   //   • interview → notes_zh / notes_en — interview report (Chinese / English)
@@ -689,8 +701,8 @@
   // take `{context}` (the linked Notion pages as background). Both render as
   // 「（无）」 when there is no sidecar, so the prompts work unchanged without
   // the calendar feature.
-  // caption_mt / caption_fix_mt use `{src_lang}` / `{dst_lang}` /
-  // `{glossary}` / `{text}` (+ `{context}` for caption_fix_mt) instead.
+  // caption_mt_hymt* use `{dst_lang}` / `{glossary}` / `{text}` (+ `{context}`)
+  // instead.
   // Delete the whole "prompts" block or any single key to fall back to
   // the built-in defaults in the code.
   "prompts": {
@@ -712,7 +724,7 @@
       "",
       "【术语表】以下是本场景常出现的专有名词（转写中与其发音相近的错误词请优先修正为表内写法；表内没有的不要强行替换）：",
       "{hotwords}",
-      "- 表里的**人名**只用于还原发音高度吻合的整个名字。不要给转写里已经成立的名字补字（「韩磊」不要改成「韩磊磊」），也不要把一串普通词句凑成表里的人名（「下来……继续」不是人名）。拿不准就保留转写原样。",
+      "- 表里的**人名**只用于还原发音高度吻合的整个名字。不要给转写里已经成立的名字补字（「张伟」不要改成「张伟磊」），也不要把一串普通词句凑成表里的人名（「下来……继续」不是人名）。拿不准就保留转写原样。",
       "",
       "【本场参会人】以下名单来自日历（可能不全，也可能有人没发言）：",
       "{roster}",
@@ -745,62 +757,7 @@
       "【文本】",
       "{transcript}"
     ],
-    // Live-caption translation prompt for the Qwen backend
-    // (live_captions.mt_provider = "qwen"). Placeholders: {src_lang} /
-    // {dst_lang} (中文/英文), {glossary} (hotword keep-verbatim
-    // instruction, may be empty), {text} (the caption line). The
-    // Marian / NLLB backends are not prompt-driven and ignore this.
-    "caption_mt": [
-      "你是专业的同声传译引擎。请把下面这句{src_lang}口语翻译成{dst_lang}，保持口语化、简洁、自然；只输出译文，不要任何解释或标注。{glossary}",
-      "",
-      "【原文】",
-      "{text}"
-    ],
-    // Combined ASR-correction + translation prompt for the Qwen caption
-    // backend (FINALIZED lines only, gated by live_captions.qwen.correct;
-    // in-flight partials keep using caption_mt). Placeholders: {src_lang}
-    // / {dst_lang} (中文/英文), {glossary} (hotword instruction, may be
-    // empty), {context} (previous finalized lines for discourse context),
-    // {text} (the caption line). Output must be two lines 修正：/翻译：.
-    "caption_fix_mt": [
-      "你是实时字幕的校对与同声传译引擎。输入是一句{src_lang}流式语音识别结果，可能有同音字错误或残缺的英文单词。",
-      "规则：",
-      "- 只修正确定的识别错误（同音字、残缺英文词），修正后的词要与原词发音相近；不确定的保持原样；不改写语义、不增删内容、不替换人名",
-      "- 「修正」行必须仍是{src_lang}（修正后的完整原文，不是翻译，不能丢掉任何分句）；「翻译」行才是{dst_lang}译文，口语化、简洁",
-      "{glossary}",
-      "上文语境（仅供理解，不要输出）：",
-      "{context}",
-      "",
-      "输出格式示例（严格两行，无其他内容）：",
-      "修正：预算下周才能确认，我们先把接口文档写完",
-      "翻译：The budget won't be confirmed until next week; let's finish the API docs first.",
-      "",
-      "【原文】",
-      "{text}"
-    ],
-    // Zero-shot twin of caption_fix_mt, used when live_captions.qwen.grammar
-    // is on: the GBNF grammar pins the two-line format at decode time, so the
-    // format example is dropped — a 1.5B model copies example wording into
-    // its own output, and few-shot underperforms zero-shot at this size.
-    // Same placeholders and same 修正：/翻译： contract. When the grammar
-    // can't be built (older llama-cpp-python), caption_fix_mt above is used
-    // instead — there the example is what keeps the format honest, so keep
-    // both blocks in sync when editing the rules.
-    "caption_fix_mt_strict": [
-      "你是实时字幕的校对与同声传译引擎。输入是一句{src_lang}流式语音识别结果，可能有同音字错误或残缺的英文单词。",
-      "规则：",
-      "- 只修正确定的识别错误（同音字、残缺英文词），修正后的词要与原词发音相近；不确定的保持原样；不改写语义、不增删内容、不替换人名",
-      "- 「修正」行必须仍是{src_lang}（修正后的完整原文，不是翻译，不能丢掉任何分句）；「翻译」行才是{dst_lang}译文，口语化、简洁",
-      "{glossary}",
-      "上文语境（仅供理解，不要输出）：",
-      "{context}",
-      "",
-      "先输出「修正：」行，再输出「翻译：」行；两行之外不要输出任何内容。",
-      "",
-      "【原文】",
-      "{text}"
-    ],
-    // Live-caption translation prompt for the HY-MT1.5 backend
+    // Live-caption translation prompt for the HY-MT backend (Hy-MT3)
     // (live_captions.mt_provider = "hymt"). This is Tencent's own template
     // from the model card — HY-MT is a dedicated translation model trained on
     // this wording, so keep edits minimal. Placeholders: {dst_lang}
@@ -850,6 +807,10 @@
       "严格按下面格式输出，每行一条，除此之外不要输出任何内容：",
       "编号 ||| 修正后的原文 ||| 译文"
     ],
+    // System prompt for isolated claude-cli calls (llm.claude.isolated):
+    // replaces Claude Code's coding-agent system prompt for every polish /
+    // notes / hotword / caption-review call made through claude.
+    "llm_system": "你是一个文本处理助手。严格按照用户消息里的要求处理其中的文字，只输出要求的结果，不要寒暄、解释或加任何前后缀。",
     // Custom goals (GUI 「自定义目标 ▾」 → 新建目标 → 「AI 生成 Prompt」):
     // expands the user's one-line goal into a full instruction prompt,
     // which is then saved (editable) with the goal. Placeholders: {name}
@@ -894,9 +855,15 @@
       "{hotwords}",
       "- 术语表是**拼写参照，不是本场人员名单**：里面的人名大多与本场无关，不要用表里的名字去补全转写中没出现的人。",
       "",
+      "【本场信息】录音时间来自录音文件；名称、日程时间、地点来自本场关联的日程（没有关联日程时不出现）：",
+      "{meeting}",
+      "- 用于概要里的名称和时间，并把转写里的相对日期（「明天」「下周三」「20 号」）换算成具体日期（如「11 月 4 日」）；名称也提示了本场的主题范围。",
+      "- 这只是登记信息，不代表实际讨论了什么：内容一律以转写为准，不要把日程标题当成会上的结论。",
+      "",
       "【本场参会人】以下名单来自本场关联的日程（可能不全；显示为「（无）」时表示没有关联日程）：",
       "{roster}",
       "- 名单是参会人，不是发言人：不要因为某人在名单里就把话或事项归到他头上。",
+      "- 转写里的 [说话人N] 来自声纹聚类：同一个 N 是同一个人，不同 N 是不同的人，不要合并。只有能从转写本身确认某个 [说话人N] 是名单中的谁（自我介绍、被别人直呼其名并接话、被点名后发言）时，才把他的发言、认领或被指派的事项写到这个人名下；确认不了就保留「说话人N」，**不要猜**。",
       "",
       "【背景资料】以下内容来自本场日程关联的文档，仅供理解背景、对齐术语和人名：",
       "{context}",
@@ -934,14 +901,20 @@
         "",
         "【术语表】本场景的专有名词（转写里与之发音或拼写相近的词请统一成表内写法；表内没有的不要强行替换）：",
         "{hotwords}",
-        "- 术语表是**拼写参照，不是本场人员名单**：里面的人名大多与本场无关。不要用表里的名字去补全转写中没出现的人，也不要给转写里已经成立的名字补字（「韩磊」→「韩磊磊」）。",
+        "- 术语表是**拼写参照，不是本场人员名单**：里面的人名大多与本场无关。不要用表里的名字去补全转写中没出现的人，也不要给转写里已经成立的名字补字（「张伟」→「张伟磊」）。",
+        "",
+        "【本场信息】录音时间来自录音文件；名称、日程时间、地点来自本场关联的日程（没有关联日程时不出现）：",
+        "{meeting}",
+        "- 用于概要里的名称和时间，并把转写里的相对日期（「明天」「下周三」「20 号」）换算成具体日期（如「11 月 4 日」）；名称也提示了本场的主题范围。",
+        "- 这只是登记信息，不代表实际讨论了什么：内容一律以转写为准，不要把日程标题当成会上的结论。",
         "",
         "【本场参会人】以下名单来自本场关联的日程（可能不全，也可能有人没发言；显示为「（无）」时表示没有关联日程，本节规则忽略）：",
         "{roster}",
         "- 行动项的负责人一般应出自这份名单。",
         "- 也确实存在名单外的人被安排事项的情况：只要转写里明确点到了这个人，就照写他的名字，并在负责人后注明「（非参会人，会上被提及）」。",
         "- 名单是参会人，不是发言人：不要因为某人在名单里就给他安排事项，更不要因为名单有 N 个人就凑出 N 个负责人。",
-        "- 名单内外都对不上，或转写没有明确指派时，负责人写「待确认」。",
+        "- 转写里的 [说话人N] 来自声纹聚类：同一个 N 是同一个人，不同 N 是不同的人，不要合并。只有能从转写本身确认某个 [说话人N] 是名单中的谁（自我介绍、被别人直呼其名并接话、被点名后发言）时，才把他的发言、认领或被指派的事项写到这个人名下；确认不了就保留「说话人N」，**不要猜**。",
+        "- 名单内外都对不上，或转写没有明确指派时，负责人写「待确认」。能看出是转写里哪位 [说话人N] 认领或被指派的，写成「待确认（说话人N）」，方便对照转写核实。",
         "",
         "术语与不确定标记：",
         "- 转写里的【？】是上一步校对没能确定的内容。只要结合术语表、上下文或转写其他位置的写法能够确定，就直接写确定的写法并**删掉【？】**；只有确实无法确定的才保留标记。",
@@ -988,14 +961,20 @@
         "",
         "[Glossary] Domain terms for this session. Normalise transcript words that are near-homophones or misspellings of a glossary entry to the glossary spelling; do not force-replace anything absent from the list:",
         "{hotwords}",
-        "- The glossary is a **spelling reference, not a roster for this session** — most of the names in it have nothing to do with this meeting. Never use a glossary name to fill in a person the transcript does not mention, and never extend a name the transcript already states (韩磊 → 韩磊磊).",
+        "- The glossary is a **spelling reference, not a roster for this session** — most of the names in it have nothing to do with this meeting. Never use a glossary name to fill in a person the transcript does not mention, and never extend a name the transcript already states (张伟 → 张伟磊).",
+        "",
+        "[Session info] The recording time comes from the audio file; title, scheduled time and location come from the linked calendar event (absent when no event was linked):",
+        "{meeting}",
+        "- Use it for the title and time in the overview, and to turn relative dates in the transcript (\"tomorrow\", \"next Wednesday\", \"the 20th\") into concrete dates (e.g. \"4 November\"); the title also hints at the session's scope.",
+        "- It is registration info only, not what was discussed: content always comes from the transcript — never present the event title as something decided in the session.",
         "",
         "[Attendees] The list below comes from the calendar event linked to this session (it may be incomplete, and some invitees may never have spoken; when it reads \"（无）\" there is no linked event and this section does not apply):",
         "{roster}",
         "- An action item's owner should normally come from this list.",
         "- People outside the list do occasionally get assigned something: where the transcript clearly names such a person, keep their name and append \"（非参会人，会上被提及）\" after it.",
         "- The list is attendees, not speakers: never assign work to someone merely because they are on it, and never manufacture N owners because the list has N people.",
-        "- When nobody on or off the list can be settled on, and where the transcript makes no explicit assignment, write \"TBD\".",
+        "- [说话人N] labels come from voice-print clustering: the same N is one person and different N are different people — never merge them. Only when the transcript itself establishes which attendee a [说话人N] is (a self-introduction, being addressed by name and answering, speaking right after being called on) attribute their statements, and what they claimed or were assigned, to that person; otherwise keep 说话人N — do not guess.",
+        "- When nobody on or off the list can be settled on, and where the transcript makes no explicit assignment, write \"TBD\". Where the transcript shows which [说话人N] claimed or was given it, write \"TBD (说话人N)\" so it can be checked against the transcript.",
         "",
         "Terminology and uncertainty markers:",
         "- 【？】 in the transcript marks something the proofreading step could not confirm. Wherever the glossary, the surrounding context, or another passage settles it, write the confirmed form and **drop the marker**; keep 【？】 only where it genuinely stays unresolved.",
@@ -1036,11 +1015,17 @@
         "",
         "【术语表】本场景的专有名词（转写里与之发音或拼写相近的词请统一成表内写法；表内没有的不要强行替换）：",
         "{hotwords}",
-        "- 术语表是**拼写参照，不是本场人员名单**：里面的人名大多与本场无关。不要用表里的名字去补全转写中没出现的人，也不要给转写里已经成立的名字补字（「韩磊」→「韩磊磊」）。",
+        "- 术语表是**拼写参照，不是本场人员名单**：里面的人名大多与本场无关。不要用表里的名字去补全转写中没出现的人，也不要给转写里已经成立的名字补字（「张伟」→「张伟磊」）。",
+        "",
+        "【本场信息】录音时间来自录音文件；名称、日程时间、地点来自本场关联的日程（没有关联日程时不出现）：",
+        "{meeting}",
+        "- 用于概要里的名称和时间，并把转写里的相对日期（「明天」「下周三」「20 号」）换算成具体日期（如「11 月 4 日」）；名称也提示了本场的主题范围。",
+        "- 这只是登记信息，不代表实际讨论了什么：内容一律以转写为准，不要把日程标题当成会上的结论。",
         "",
         "【本场参会人】以下名单来自本场关联的日程（可能不全，也可能有人没发言；显示为「（无）」时表示没有关联日程，本节规则忽略）：",
         "{roster}",
-        "- 只用来核对人名写法。不要因为某人在名单里，就把转写里没有的发言、观点或事项安到他头上。",
+        "- 用来核对人名写法，以及按下一条把 [说话人N] 对应到具体的人。不要因为某人在名单里，就把转写里没有的发言、观点或事项安到他头上。",
+        "- 转写里的 [说话人N] 来自声纹聚类：同一个 N 是同一个人，不同 N 是不同的人，不要合并。只有能从转写本身确认某个 [说话人N] 是名单中的谁（自我介绍、被别人直呼其名并接话、被点名后发言）时，才把他的发言、认领或被指派的事项写到这个人名下；确认不了就保留「说话人N」，**不要猜**。",
         "",
         "术语与不确定标记：",
         "- 转写里的【？】是上一步校对没能确定的内容。只要结合术语表、上下文或转写其他位置的写法能够确定，就直接写确定的写法并**删掉【？】**；只有确实无法确定的才保留标记。",
@@ -1084,11 +1069,17 @@
         "",
         "[Glossary] Domain terms for this session. Normalise transcript words that are near-homophones or misspellings of a glossary entry to the glossary spelling; do not force-replace anything absent from the list:",
         "{hotwords}",
-        "- The glossary is a **spelling reference, not a roster for this session** — most of the names in it have nothing to do with this session. Never use a glossary name to fill in a person the transcript does not mention, and never extend a name the transcript already states (韩磊 → 韩磊磊).",
+        "- The glossary is a **spelling reference, not a roster for this session** — most of the names in it have nothing to do with this session. Never use a glossary name to fill in a person the transcript does not mention, and never extend a name the transcript already states (张伟 → 张伟磊).",
+        "",
+        "[Session info] The recording time comes from the audio file; title, scheduled time and location come from the linked calendar event (absent when no event was linked):",
+        "{meeting}",
+        "- Use it for the title and time in the overview, and to turn relative dates in the transcript (\"tomorrow\", \"next Wednesday\", \"the 20th\") into concrete dates (e.g. \"4 November\"); the title also hints at the session's scope.",
+        "- It is registration info only, not what was discussed: content always comes from the transcript — never present the event title as something decided in the session.",
         "",
         "[Attendees] The list below comes from the calendar event linked to this session (it may be incomplete, and some invitees may never have spoken; when it reads \"（无）\" there is no linked event and this section does not apply):",
         "{roster}",
-        "- Use it only to get name spellings right. Never attribute a statement, an opinion or a task to someone just because they appear on it.",
+        "- Use it to get name spellings right, and to map [说话人N] to a person as the next point describes. Never attribute a statement, an opinion or a task to someone just because they appear on it.",
+        "- [说话人N] labels come from voice-print clustering: the same N is one person and different N are different people — never merge them. Only when the transcript itself establishes which attendee a [说话人N] is (a self-introduction, being addressed by name and answering, speaking right after being called on) attribute their statements, and what they claimed or were assigned, to that person; otherwise keep 说话人N — do not guess.",
         "",
         "Terminology and uncertainty markers:",
         "- 【？】 in the transcript marks something the proofreading step could not confirm. Wherever the glossary, the surrounding context, or another passage settles it, write the confirmed form and **drop the marker**; keep 【？】 only where it genuinely stays unresolved.",
@@ -1151,11 +1142,17 @@
         "",
         "【术语表】本场景的专有名词（转写里与之发音或拼写相近的词请统一成表内写法；表内没有的不要强行替换）：",
         "{hotwords}",
-        "- 术语表是**拼写参照，不是本场人员名单**：里面的人名大多与本场无关。不要用表里的名字去补全转写中没出现的人，也不要给转写里已经成立的名字补字（「韩磊」→「韩磊磊」）。",
+        "- 术语表是**拼写参照，不是本场人员名单**：里面的人名大多与本场无关。不要用表里的名字去补全转写中没出现的人，也不要给转写里已经成立的名字补字（「张伟」→「张伟磊」）。",
+        "",
+        "【本场信息】录音时间来自录音文件；名称、日程时间、地点来自本场关联的日程（没有关联日程时不出现）：",
+        "{meeting}",
+        "- 用于概要里的名称和时间，并把转写里的相对日期（「明天」「下周三」「20 号」）换算成具体日期（如「11 月 4 日」）；名称也提示了本场的主题范围。",
+        "- 这只是登记信息，不代表实际讨论了什么：内容一律以转写为准，不要把日程标题当成会上的结论。",
         "",
         "【本场参会人】以下名单来自本场关联的日程（可能不全，也可能有人没发言；显示为「（无）」时表示没有关联日程，本节规则忽略）：",
         "{roster}",
-        "- 只用来核对人名写法。不要因为某人在名单里，就把转写里没有的发言、观点或事项安到他头上。",
+        "- 用来核对人名写法，以及按下一条把 [说话人N] 对应到具体的人。不要因为某人在名单里，就把转写里没有的发言、观点或事项安到他头上。",
+        "- 转写里的 [说话人N] 来自声纹聚类：同一个 N 是同一个人，不同 N 是不同的人，不要合并。只有能从转写本身确认某个 [说话人N] 是名单中的谁（自我介绍、被别人直呼其名并接话、被点名后发言）时，才把他的发言、认领或被指派的事项写到这个人名下；确认不了就保留「说话人N」，**不要猜**。",
         "",
         "术语与不确定标记：",
         "- 转写里的【？】是上一步校对没能确定的内容。只要结合术语表、上下文或转写其他位置的写法能够确定，就直接写确定的写法并**删掉【？】**；只有确实无法确定的才保留标记。技术分享里的通用词（Redis、VPN、CI、GitHub、prompt、endpoint 等）不需要标记。",
@@ -1213,11 +1210,17 @@
         "",
         "[Glossary] Domain terms for this session. Normalise transcript words that are near-homophones or misspellings of a glossary entry to the glossary spelling; do not force-replace anything absent from the list:",
         "{hotwords}",
-        "- The glossary is a **spelling reference, not a roster for this session** — most of the names in it have nothing to do with this session. Never use a glossary name to fill in a person the transcript does not mention, and never extend a name the transcript already states (韩磊 → 韩磊磊).",
+        "- The glossary is a **spelling reference, not a roster for this session** — most of the names in it have nothing to do with this session. Never use a glossary name to fill in a person the transcript does not mention, and never extend a name the transcript already states (张伟 → 张伟磊).",
+        "",
+        "[Session info] The recording time comes from the audio file; title, scheduled time and location come from the linked calendar event (absent when no event was linked):",
+        "{meeting}",
+        "- Use it for the title and time in the overview, and to turn relative dates in the transcript (\"tomorrow\", \"next Wednesday\", \"the 20th\") into concrete dates (e.g. \"4 November\"); the title also hints at the session's scope.",
+        "- It is registration info only, not what was discussed: content always comes from the transcript — never present the event title as something decided in the session.",
         "",
         "[Attendees] The list below comes from the calendar event linked to this session (it may be incomplete, and some invitees may never have spoken; when it reads \"（无）\" there is no linked event and this section does not apply):",
         "{roster}",
-        "- Use it only to get name spellings right. Never attribute a statement, an opinion or a task to someone just because they appear on it.",
+        "- Use it to get name spellings right, and to map [说话人N] to a person as the next point describes. Never attribute a statement, an opinion or a task to someone just because they appear on it.",
+        "- [说话人N] labels come from voice-print clustering: the same N is one person and different N are different people — never merge them. Only when the transcript itself establishes which attendee a [说话人N] is (a self-introduction, being addressed by name and answering, speaking right after being called on) attribute their statements, and what they claimed or were assigned, to that person; otherwise keep 说话人N — do not guess.",
         "",
         "Terminology and uncertainty markers:",
         "- 【？】 in the transcript marks something the proofreading step could not confirm. Wherever the glossary, the surrounding context, or another passage settles it, write the confirmed form and **drop the marker**; keep 【？】 only where it genuinely stays unresolved. Everyday technical vocabulary (Redis, VPN, CI, GitHub, prompt, endpoint …) needs no marker.",

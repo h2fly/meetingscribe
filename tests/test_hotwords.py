@@ -1,6 +1,6 @@
 """
 Tests for the hotword automation (Schemes A+B: rule-based + LLM extraction
-merged into config.jsonc's stt.funasr.hotword) and the Qwen caption MT
+merged into config.jsonc's stt.funasr.hotword) and the HY-MT caption MT
 backend (Scheme C: llama.cpp + hotword glossary).
 Run: pytest tests/
 """
@@ -235,7 +235,7 @@ class TestAutoUpdateHotwords:
                                         {"stt": {"funasr": {}}}) == []
 
 
-# ── Scheme C: _QwenCaptionMT ─────────────────────────────────────────────────
+# ── Scheme C: llama.cpp caption MT (_HYMTCaptionMT) ──────────────────────────
 
 class _FakeLlama:
     def __init__(self, **kwargs):
@@ -266,60 +266,6 @@ def clear_backend_cache():
     ms._caption_backend_cache.clear()
 
 
-def _qwen(fake_llama, hotword=""):
-    lc = {"qwen": {"model_path": str(fake_llama)}}
-    return ms._QwenCaptionMT({}, lc, hotword=hotword)
-
-
-class TestQwenCaptionMT:
-    def test_gpu_offload_enabled_by_default(self, fake_llama):
-        mt = _qwen(fake_llama)
-        assert mt._llm.kwargs["n_gpu_layers"] == -1
-
-    def test_zh_to_en_direction_and_output_stripped(self, fake_llama):
-        mt = _qwen(fake_llama)
-        out = mt.translate("我们今天讨论架构方案")
-        assert out == "TRANSLATED"
-        prompt = mt._llm.prompts[-1]
-        assert "中文" in prompt and "翻译成英文" in prompt
-        assert "我们今天讨论架构方案" in prompt
-
-    def test_en_to_zh_direction(self, fake_llama):
-        mt = _qwen(fake_llama)
-        mt.translate("let's review the deployment plan")
-        assert "翻译成中文" in mt._llm.prompts[-1]
-
-    def test_glossary_injected_on_hotword_hit(self, fake_llama):
-        mt = _qwen(fake_llama, hotword="Kong GKE API网关")
-        mt.translate("我们把流量切到Kong和API网关上")
-        prompt = mt._llm.prompts[-1]
-        assert "必须原样保留" in prompt
-        assert "Kong" in prompt and "API网关" in prompt
-        assert "GKE" not in prompt   # not hit → not in glossary
-
-    def test_hit_matching_is_case_insensitive(self, fake_llama):
-        mt = _qwen(fake_llama, hotword="Kong")
-        mt.translate("kong 的插件机制")
-        assert "必须原样保留" in mt._llm.prompts[-1]
-
-    def test_no_glossary_without_hits(self, fake_llama):
-        mt = _qwen(fake_llama, hotword="Kong GKE")
-        mt.translate("我们聊聊排期")
-        assert "必须原样保留" not in mt._llm.prompts[-1]
-
-    def test_missing_model_path_raises(self, fake_llama, tmp_path):
-        lc = {"qwen": {"model_path": str(tmp_path / "nope.gguf")}}
-        with pytest.raises(RuntimeError, match="不存在"):
-            ms._QwenCaptionMT({}, lc)
-
-    def test_missing_llama_cpp_raises_pip_hint(self, monkeypatch, tmp_path):
-        monkeypatch.setitem(sys.modules, "llama_cpp", None)
-        gguf = tmp_path / "m.gguf"
-        gguf.write_bytes(b"GGUF")
-        with pytest.raises(RuntimeError, match="llama-cpp-python"):
-            ms._QwenCaptionMT({}, {"qwen": {"model_path": str(gguf)}})
-
-
 def _hymt(fake_llama, hotword="", phrases=None):
     lc = {"hymt": {"model_path": str(fake_llama)}}
     return ms._HYMTCaptionMT({}, lc, hotword=hotword, phrases=phrases)
@@ -332,14 +278,14 @@ class TestHYMTCaptionMT:
     def test_en_to_zh_uses_model_card_template(self, fake_llama):
         mt = _hymt(fake_llama)
         assert mt.translate("let's review the deployment plan") == "TRANSLATED"
-        prompt = mt._llm.prompts[-1]
+        prompt = mt._llm.prompts[0]
         assert prompt.startswith("将以下文本翻译为中文")
         assert prompt.rstrip().endswith("let's review the deployment plan")
 
     def test_zh_to_en_direction(self, fake_llama):
         mt = _hymt(fake_llama)
         mt.translate("我们今天讨论架构方案")
-        assert "翻译为英文" in mt._llm.prompts[-1]
+        assert "翻译为英文" in mt._llm.prompts[0]
 
     def test_greedy_with_card_repetition_penalty(self, fake_llama):
         mt = _hymt(fake_llama)
@@ -351,7 +297,7 @@ class TestHYMTCaptionMT:
     def test_terminology_block_maps_hits_to_themselves(self, fake_llama):
         mt = _hymt(fake_llama, hotword="BigQuery GKE", phrases=["Cloud SQL"])
         mt.translate("we moved it from cloud sql to BigQuery")
-        prompt = mt._llm.prompts[-1]
+        prompt = mt._llm.prompts[0]
         assert prompt.startswith("参考下面的翻译：")
         assert "BigQuery 翻译成 BigQuery" in prompt
         assert "Cloud SQL 翻译成 Cloud SQL" in prompt
@@ -362,7 +308,7 @@ class TestHYMTCaptionMT:
         # English line pinning it stops the translation.
         mt = _hymt(fake_llama, hotword="support release Yeah GKE K8s")
         mt.translate("Yeah support will release it on GKE and K8s")
-        prompt = mt._llm.prompts[-1]
+        prompt = mt._llm.prompts[0]
         assert "GKE 翻译成 GKE" in prompt and "K8s 翻译成 K8s" in prompt
         for w in ("support", "release", "Yeah"):
             assert f"{w} 翻译成" not in prompt
@@ -370,39 +316,34 @@ class TestHYMTCaptionMT:
     def test_plain_words_still_pinned_on_chinese_lines(self, fake_llama):
         mt = _hymt(fake_llama, hotword="release")
         mt.translate("这个版本下周 release 到生产环境")
-        assert "release 翻译成 release" in mt._llm.prompts[-1]
+        assert "release 翻译成 release" in mt._llm.prompts[0]
 
     def test_word_boundary_matching(self, fake_llama):
         mt = _hymt(fake_llama, hotword="CU AI")
         mt.translate("the customer wants to maintain it")
-        assert "参考下面的翻译" not in mt._llm.prompts[-1]
+        assert "参考下面的翻译" not in mt._llm.prompts[0]
 
     def test_no_terminology_block_without_hits(self, fake_llama):
         mt = _hymt(fake_llama, hotword="BigQuery")
         mt.translate("nothing relevant here")
-        assert "参考下面的翻译" not in mt._llm.prompts[-1]
-
-    def test_translate_only_no_correction_path(self, fake_llama):
-        # The MT worker dispatches on this attribute; HY-MT must take the
-        # plain translate path, never the 修正/翻译 contract.
-        assert not hasattr(_hymt(fake_llama), "correct_and_translate")
+        assert "参考下面的翻译" not in mt._llm.prompts[0]
 
     def test_context_uses_contextual_template(self, fake_llama):
         mt = _hymt(fake_llama)
         mt.translate("and then we ship it", context=["We fixed the bug."])
-        prompt = mt._llm.prompts[-1]
+        prompt = mt._llm.prompts[0]
         assert prompt.startswith("We fixed the bug.\n参考上面的信息")
         assert prompt.rstrip().endswith("and then we ship it")
 
     def test_no_context_uses_plain_template(self, fake_llama):
         mt = _hymt(fake_llama)
         mt.translate("and then we ship it", context=[])
-        assert mt._llm.prompts[-1].startswith("将以下文本翻译为中文")
+        assert mt._llm.prompts[0].startswith("将以下文本翻译为中文")
 
     def test_placeholder_in_caption_text_not_expanded(self, fake_llama):
         mt = _hymt(fake_llama)
         mt.translate("literally {text} here", context=["said {context} once"])
-        prompt = mt._llm.prompts[-1]
+        prompt = mt._llm.prompts[0]
         assert "said {context} once" in prompt
         assert prompt.rstrip().endswith("literally {text} here")
 
@@ -433,125 +374,18 @@ class TestHYMTCaptionMT:
         assert eng._load_mt_backend() is sentinel
 
 
-class TestParseFixMt:
-    def test_two_line_format(self):
-        out = "修正：我们把流量切到GKE\n翻译：We route traffic to GKE"
-        assert ms._parse_fix_mt(out, "我们把流量切到G K E") == (
-            "我们把流量切到GKE", "We route traffic to GKE")
-
-    def test_ascii_colon_tolerated(self):
-        assert ms._parse_fix_mt("修正: A词\n翻译: B", "A词") == ("A词", "B")
-
-    def test_missing_translation_falls_back_to_plain_translation(self):
-        # Model ignored the format → whole reply treated as translation,
-        # source untouched.
-        assert ms._parse_fix_mt("Just a translation.", "原文") == (
-            "原文", "Just a translation.")
-
-    def test_suspicious_fixed_length_distrusted(self):
-        out = "修正：好\n翻译：ok"
-        fixed, trans = ms._parse_fix_mt(out, "这是一个相当长的原始句子内容")
-        assert fixed == "这是一个相当长的原始句子内容" and trans == "ok"
-
-    def test_empty_reply(self):
-        assert ms._parse_fix_mt("", "原文") == ("原文", "")
-
-    def test_dropped_clause_rejected(self):
-        # A bare prefix scores high on similarity but loses content —
-        # the length guard must keep the original line.
-        original = "我们把流量切到新集群上，机器人会自动通知大家"
-        out = "修正：我们把流量切到新集群上\n翻译：We switch traffic."
-        assert ms._parse_fix_mt(out, original) == (original, "We switch traffic.")
-
-    def test_rewrite_masquerade_rejected(self):
-        # An English translation smuggled into the 修正 line is discarded.
-        original = "这个方案明天再讨论"
-        out = ("修正：Let's discuss the plan tomorrow\n"
-               "翻译：Let's discuss the plan tomorrow")
-        fixed, _ = ms._parse_fix_mt(out, original)
-        assert fixed == original
-
-
-class _FixFakeLlama(_FakeLlama):
-    def create_chat_completion(self, messages, **kwargs):
-        self.prompts.append(messages[0]["content"])
-        self.call_kwargs.append(kwargs)
-        return {"choices": [{"message": {
-            "content": "修正：我们把流量切到GKE集群\n翻译：We route traffic to the GKE cluster"}}]}
-
-
-class TestQwenCorrectAndTranslate:
-    def _fix_qwen(self, monkeypatch, tmp_path, hotword="", correct=True):
-        mod = types.ModuleType("llama_cpp")
-        mod.Llama = _FixFakeLlama
-        monkeypatch.setitem(sys.modules, "llama_cpp", mod)
-        gguf = tmp_path / "fake.gguf"
-        gguf.write_bytes(b"GGUF")
-        lc = {"qwen": {"model_path": str(gguf), "correct": correct}}
-        return ms._QwenCaptionMT({}, lc, hotword=hotword)
-
-    def test_returns_fixed_and_translation(self, monkeypatch, tmp_path):
-        mt = self._fix_qwen(monkeypatch, tmp_path)
-        fixed, trans = mt.correct_and_translate("我们把流量切到G K E集群", [])
-        assert fixed == "我们把流量切到GKE集群"
-        assert trans == "We route traffic to the GKE cluster"
-
-    def test_context_in_prompt(self, monkeypatch, tmp_path):
-        mt = self._fix_qwen(monkeypatch, tmp_path, hotword="GKE ChatOps")
-        mt.correct_and_translate("测试句子", ["上一句A", "上一句B"])
-        prompt = mt._llm.prompts[-1]
-        assert "上一句A" in prompt and "上一句B" in prompt
-        assert "修正：" in prompt and "测试句子" in prompt
-
-    def test_glossary_is_line_scoped_not_whole_table(self, monkeypatch, tmp_path):
-        """Only hotwords this line plausibly contains get injected — dumping
-        the whole table is what made the model apply unrelated terms."""
-        mt = self._fix_qwen(monkeypatch, tmp_path, hotword="GKE ChatOps Kong")
-        mt.correct_and_translate("我们把流量切到 GKE 集群", [])
-        prompt = mt._llm.prompts[-1]
-        assert "GKE" in prompt                       # literal hit
-        assert "ChatOps" not in prompt and "Kong" not in prompt
-
-    def test_glossary_includes_fuzzy_asr_miss(self, monkeypatch, tmp_path):
-        # The correction use case: ASR mangled ChatOps into 拆特ops, so the
-        # term must still reach the prompt even without a literal match.
-        mt = self._fix_qwen(monkeypatch, tmp_path, hotword="GKE ChatOps")
-        mt.correct_and_translate("拆特ops的审批流程", [])
-        prompt = mt._llm.prompts[-1]
-        assert "ChatOps" in prompt and "GKE" not in prompt
-
-    def test_no_glossary_block_when_nothing_matches(self, monkeypatch, tmp_path):
-        mt = self._fix_qwen(monkeypatch, tmp_path, hotword="GKE ChatOps")
-        mt.correct_and_translate("今天天气不错", [])
-        prompt = mt._llm.prompts[-1]
-        assert "术语表" not in prompt
-
-    def test_empty_context_placeholder(self, monkeypatch, tmp_path):
-        mt = self._fix_qwen(monkeypatch, tmp_path)
-        mt.correct_and_translate("测试", [])
-        assert "（无）" in mt._llm.prompts[-1]
-
-    def test_correct_disabled_falls_back_to_translate(self, monkeypatch, tmp_path):
-        mt = self._fix_qwen(monkeypatch, tmp_path, correct=False)
-        fixed, trans = mt.correct_and_translate("测试句子", [])
-        assert fixed == "测试句子"
-        # plain translate path used → prompt is the caption_mt template
-        assert "同声传译引擎" in mt._llm.prompts[-1]
-        assert "修正：" not in mt._llm.prompts[-1]
-
-
-class TestLoadMtBackendQwen:
+class TestLoadMtBackendHymt:
     def _engine(self, fake_llama, hotword="Kong"):
         cfg = {
-            "live_captions": {"mt_provider": "qwen",
-                              "qwen": {"model_path": str(fake_llama)}},
+            "live_captions": {"mt_provider": "hymt",
+                              "hymt": {"model_path": str(fake_llama)}},
             "stt": {"funasr": {"hotword": hotword}},
         }
         return ms.LiveCaptionEngine(cfg, lambda ev: None)
 
-    def test_selects_qwen_backend(self, fake_llama):
+    def test_selects_hymt_backend(self, fake_llama):
         backend = self._engine(fake_llama)._load_mt_backend()
-        assert isinstance(backend, ms._QwenCaptionMT)
+        assert isinstance(backend, ms._HYMTCaptionMT)
         assert backend._hotwords == ["Kong"]
 
     def test_cached_backend_gets_hotword_refresh(self, fake_llama):
@@ -560,22 +394,22 @@ class TestLoadMtBackendQwen:
         assert second is first
         assert second._hotwords == ["Kong", "GKE"]
 
-    def test_falls_back_to_default_backend_on_qwen_failure(self, monkeypatch):
+    def test_falls_back_to_opus_mt_on_hymt_failure(self, monkeypatch):
         class _Boom:
             def __init__(self, *a, **k):
                 raise RuntimeError("no llama")
 
         marian = object()
-        monkeypatch.setattr(ms, "_QwenCaptionMT", _Boom)
+        monkeypatch.setattr(ms, "_HYMTCaptionMT", _Boom)
         monkeypatch.setattr(ms, "_MarianCaptionMT", lambda lc: marian)
-        eng = ms.LiveCaptionEngine({"live_captions": {"mt_provider": "qwen"}}, lambda ev: None)
+        eng = ms.LiveCaptionEngine({"live_captions": {"mt_provider": "hymt"}}, lambda ev: None)
         assert eng._load_mt_backend() is marian
 
-    def test_default_provider_skips_qwen(self, monkeypatch):
+    def test_default_provider_skips_hymt(self, monkeypatch):
         marian = object()
         monkeypatch.setattr(
-            ms, "_QwenCaptionMT",
-            lambda *a, **k: pytest.fail("qwen must not load for default"))
+            ms, "_HYMTCaptionMT",
+            lambda *a, **k: pytest.fail("hymt must not load for default"))
         monkeypatch.setattr(ms, "_MarianCaptionMT", lambda lc: marian)
         eng = ms.LiveCaptionEngine({"live_captions": {"mt_provider": "default"}}, lambda ev: None)
         assert eng._load_mt_backend() is marian
@@ -608,7 +442,7 @@ class TestCmdHotwordsBody:
 
 class TestPromptParity:
     @pytest.mark.parametrize(
-        "key", ["polish", "hotwords_extract", "caption_mt", "caption_fix_mt",
+        "key", ["polish", "hotwords_extract",
                 "caption_mt_hymt", "caption_mt_hymt_context"])
     def test_config_jsonc_matches_defaults(self, key):
         repo_cfg = Path(ms.__file__).parent / "config.jsonc"
@@ -620,20 +454,9 @@ class TestPromptParity:
     def test_hotwords_extract_has_transcript_token(self):
         assert "{transcript}" in ms._resolve_prompt({}, "hotwords_extract")
 
-    def test_caption_mt_has_its_placeholders(self):
-        tpl = ms._resolve_prompt({}, "caption_mt")
-        for token in ("{src_lang}", "{dst_lang}", "{glossary}", "{text}"):
-            assert token in tpl
-
     def test_caption_mt_hymt_has_its_placeholders(self):
         tpl = ms._resolve_prompt({}, "caption_mt_hymt")
         for token in ("{dst_lang}", "{glossary}", "{text}"):
-            assert token in tpl
-
-    def test_caption_fix_mt_has_its_placeholders(self):
-        tpl = ms._resolve_prompt({}, "caption_fix_mt")
-        for token in ("{src_lang}", "{dst_lang}", "{glossary}",
-                      "{context}", "{text}"):
             assert token in tpl
 
     @pytest.mark.parametrize("mode", ["meeting", "interview", "sharing"])
@@ -694,137 +517,6 @@ class TestGenerateNotesSubstitution:
         assert all(p.count("SecretTerm") == 1 for p in seen)
 
 
-class TestGlossaryCandidates:
-    """Line-scoped glossary selection. Injecting the whole hotword table
-    (auto-grows to hotwords.max_count = 100) is what made the 1.5B model
-    invent relations between unrelated terms."""
-
-    HW = ["ChatOps", "GKE", "gVisor", "LangGraph", "李雷", "AE"]
-
-    def test_literal_hit(self):
-        assert ms._glossary_candidates("切到 GKE 集群", self.HW) == ["GKE"]
-
-    def test_unrelated_terms_excluded(self):
-        out = ms._glossary_candidates("切到 GKE 集群", self.HW)
-        assert "ChatOps" not in out and "LangGraph" not in out
-
-    def test_fuzzy_hit_on_mangled_ascii(self):
-        # The correction use case: ASR wrote 拆特ops for ChatOps.
-        assert ms._glossary_candidates("拆特ops的审批", self.HW) == ["ChatOps"]
-
-    def test_case_insensitive_literal(self):
-        assert ms._glossary_candidates("用 chatops 通知", self.HW) == ["ChatOps"]
-
-    def test_no_match_returns_empty(self):
-        assert ms._glossary_candidates("今天天气不错", self.HW) == []
-
-    def test_pure_cjk_term_is_literal_only(self):
-        # 里雷 is a homophone of 李雷 but shares no character; matching it
-        # would need pinyin, so it is deliberately not a hit.
-        assert ms._glossary_candidates("里雷说下周", self.HW) == []
-        assert ms._glossary_candidates("李雷说下周", self.HW) == ["李雷"]
-
-    def test_literal_hits_rank_before_fuzzy(self):
-        out = ms._glossary_candidates("拆特ops 和 GKE", self.HW)
-        assert out[0] == "GKE" and "ChatOps" in out
-
-    def test_capped_at_limit(self):
-        hw = [f"Term{i}" for i in range(20)]
-        out = ms._glossary_candidates("term0 term1 term2 term3", hw, limit=2)
-        assert len(out) == 2
-
-    def test_short_hotwords_ignored(self):
-        assert ms._glossary_candidates("a b c", ["a", "b"]) == []
-
-    def test_empty_inputs(self):
-        assert ms._glossary_candidates("", self.HW) == []
-        assert ms._glossary_candidates("GKE", []) == []
-        assert ms._glossary_candidates("GKE", None) == []
-
-    def test_two_char_span_needs_literal_match(self):
-        # Spans shorter than 3 chars are too noisy to fuzzy-match against
-        # (an "AE" hotword would otherwise hit any 2-letter token).
-        assert ms._glossary_candidates("这个 ok 吗", ["AE"]) == []
-
-
-class _GrammarSpy:
-    """Fake llama_cpp.LlamaGrammar recording the GBNF handed to it."""
-    seen: list = []
-
-    def __init__(self, src):
-        self.src = src
-
-    @classmethod
-    def from_string(cls, src, verbose=True):
-        cls.seen.append(src)
-        return cls(src)
-
-
-class TestQwenGrammar:
-    def _make(self, monkeypatch, tmp_path, grammar_cls=_GrammarSpy,
-              grammar_cfg=True):
-        mod = types.ModuleType("llama_cpp")
-        mod.Llama = _FixFakeLlama
-        if grammar_cls is not None:
-            mod.LlamaGrammar = grammar_cls
-        monkeypatch.setitem(sys.modules, "llama_cpp", mod)
-        gguf = tmp_path / "fake.gguf"
-        gguf.write_bytes(b"GGUF")
-        lc = {"qwen": {"model_path": str(gguf), "grammar": grammar_cfg}}
-        return ms._QwenCaptionMT({}, lc, hotword="GKE")
-
-    def test_grammar_built_and_passed_to_completion(self, monkeypatch, tmp_path):
-        _GrammarSpy.seen = []
-        mt = self._make(monkeypatch, tmp_path)
-        assert mt._fix_grammar is not None
-        assert any("修正：" in g for g in _GrammarSpy.seen)
-        mt.correct_and_translate("测试句子", [])
-        assert isinstance(mt._llm.call_kwargs[-1].get("grammar"), _GrammarSpy)
-
-    def test_plain_translate_stays_unconstrained(self, monkeypatch, tmp_path):
-        """The translate path also serves in-flight partials: GBNF sampling
-        measured +0.30 s/line there and has no structure to enforce, so the
-        grammar must stay off it even when enabled."""
-        mt = self._make(monkeypatch, tmp_path)
-        mt.translate("测试句子")
-        assert "grammar" not in mt._llm.call_kwargs[-1]
-
-    def test_grammar_selects_zero_shot_prompt(self, monkeypatch, tmp_path):
-        mt = self._make(monkeypatch, tmp_path)
-        mt.correct_and_translate("测试句子", [])
-        prompt = mt._llm.prompts[-1]
-        # zero-shot: instructions only, no worked example to copy from
-        assert "先输出「修正：」行" in prompt
-        assert "预算下周才能确认" not in prompt
-
-    def test_grammar_disabled_by_config_uses_few_shot(self, monkeypatch, tmp_path):
-        mt = self._make(monkeypatch, tmp_path, grammar_cfg=False)
-        assert mt._fix_grammar is None
-        mt.correct_and_translate("测试句子", [])
-        assert "预算下周才能确认" in mt._llm.prompts[-1]
-        assert "grammar" not in mt._llm.call_kwargs[-1]
-
-    def test_old_llama_without_grammar_falls_back(self, monkeypatch, tmp_path):
-        # Bounded repetition {m,n} needs a recent llama.cpp; a build that
-        # can't parse it must degrade to the few-shot prompt, not crash.
-        class _Boom:
-            @staticmethod
-            def from_string(src, verbose=True):
-                raise ValueError("expecting ')' at {1,400}")
-
-        mt = self._make(monkeypatch, tmp_path, grammar_cls=_Boom)
-        assert mt._fix_grammar is None
-        mt.correct_and_translate("测试句子", [])
-        assert "预算下周才能确认" in mt._llm.prompts[-1]
-        assert "grammar" not in mt._llm.call_kwargs[-1]
-
-    def test_missing_grammar_class_falls_back(self, monkeypatch, tmp_path):
-        mt = self._make(monkeypatch, tmp_path, grammar_cls=None)
-        assert mt._fix_grammar is None
-        mt.correct_and_translate("测试句子", [])
-        assert "预算下周才能确认" in mt._llm.prompts[-1]
-
-
 class TestCloseCaptionLlmBackends:
     def test_waits_for_inflight_call_before_closing(self, monkeypatch):
         import threading
@@ -854,6 +546,26 @@ class TestCloseCaptionLlmBackends:
     def test_backend_without_llm_is_skipped(self, monkeypatch):
         monkeypatch.setitem(ms._caption_backend_cache, ("mt", "marian"), object())
         ms._close_caption_llm_backends()       # must not raise
+
+    def test_second_close_does_not_wait_on_held_lock(self, monkeypatch):
+        """The GUI closes before quit(), then atexit may run it again: the
+        closed backend must be gone, not waited on for 10 s."""
+        import threading
+        import time as _time
+
+        class _LLM:
+            def close(self):
+                pass
+
+        backend = types.SimpleNamespace(_llm=_LLM(), _llm_lock=threading.Lock())
+        monkeypatch.setattr(ms, "_caption_backend_cache",
+                            {("mt", "hymt"): backend, ("mt", "marian"): object()})
+        assert ms._close_caption_llm_backends() == 1
+        assert ("mt", "hymt") not in ms._caption_backend_cache
+        assert ("mt", "marian") in ms._caption_backend_cache
+        t0 = _time.time()
+        assert ms._close_caption_llm_backends() == 0
+        assert _time.time() - t0 < 1.0
 
 
 class TestReleaseCaptionModels:

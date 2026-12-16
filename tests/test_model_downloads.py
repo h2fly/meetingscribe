@@ -37,7 +37,7 @@ def _labels(missing):
 
 
 def test_transcription_lists_all_three_on_a_fresh_machine():
-    missing = ms._models_missing_for_transcription({})
+    missing = ms._models_missing_for_transcription({"transcribe_provider": "funasr"})
     assert _labels(missing) == ["paraformer-large", "FSMN-VAD", "CT-Punc"]
     assert sum(mb for _, mb in missing) > 2000
 
@@ -45,18 +45,22 @@ def test_transcription_lists_all_three_on_a_fresh_machine():
 def test_transcription_nothing_when_cached(empty_caches):
     for alias in ("paraformer-zh", "fsmn-vad", "ct-punc"):
         _put_funasr(empty_caches, alias)
-    assert ms._models_missing_for_transcription({}) == []
+    assert ms._models_missing_for_transcription({"transcribe_provider": "funasr"}) == []
 
 
 def test_config_without_weights_still_counts_as_missing(empty_caches):
     # An interrupted download leaves configuration.json but no weights.
     _put_funasr(empty_caches, "ct-punc", weight=None)
-    assert "CT-Punc" in _labels(ms._models_missing_for_transcription({}))
+    assert "CT-Punc" in _labels(ms._models_missing_for_transcription({"transcribe_provider": "funasr"}))
 
 
 def test_diarization_adds_campplus():
-    cfg = {"stt": {"funasr": {"spk_model": "cam++"}}}
+    # FunASR's own diarization still pulls the modelscope cam++ ...
+    cfg = {"transcribe_provider": "funasr", "stt": {"funasr": {"spk_model": "cam++"}}}
     assert "cam++" in _labels(ms._models_missing_for_transcription(cfg))
+    # ... the default SenseVoice path uses the sherpa-onnx export instead.
+    cfg = {"stt": {"funasr": {"spk_model": "cam++"}}}
+    assert "cam++ 声纹" in _labels(ms._models_missing_for_transcription(cfg))
 
 
 def test_cloud_transcription_needs_nothing():
@@ -73,8 +77,9 @@ def test_captions_en_with_hymt(empty_caches):
     lc = {"language": "en", "translate_to": "zh", "mt_provider": "hymt",
           "speaker_id": {"enabled": False}}
     missing = ms._models_missing_for_captions({}, lc)
-    assert _labels(missing) == ["Nemotron Speech EN 0.6B", "HY-MT 1.5 1.8B"]
-    # English sessions never refine, so the FunASR stack is not announced.
+    assert _labels(missing) == ["Nemotron Speech EN 0.6B", "English punctuation",
+                                "Hy-MT3 1.8B", "SenseVoice Small"]
+    # English refines with SenseVoice only, so the FunASR stack is not announced.
     assert "paraformer-large" not in _labels(missing)
 
 
@@ -86,26 +91,30 @@ def test_captions_translation_off_skips_mt():
 
 
 def test_captions_zh_refine_and_speaker_share_funasr_entries():
-    lc = {"language": "zh", "translate_to": "off", "refine": True}
+    lc = {"language": "zh", "translate_to": "off", "refine": True,
+          "refine_engine": "funasr"}
     labels = _labels(ms._models_missing_for_captions({}, lc))
     assert labels == ["Streaming Paraformer zh-en", "paraformer-large",
-                      "FSMN-VAD", "CT-Punc", "cam++"]
+                      "FSMN-VAD", "CT-Punc", "cam++ 声纹"]
 
 
 def test_captions_nothing_once_downloaded(empty_caches):
     lc = {"language": "en", "translate_to": "zh", "mt_provider": "hymt",
-          "speaker_id": {"enabled": False}}
+          "refine": False, "speaker_id": {"enabled": False}}
     models = empty_caches / "cfg" / "models"
     stem = "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"
     (models / stem).mkdir(parents=True)
     (models / stem / "tokens.txt").write_text("a 0")
-    (models / "HY-MT1.5-1.8B-Q4_K_M.gguf").write_bytes(b"x")
+    (models / ms._EN_PUNCT_STEM).mkdir()
+    (models / ms._EN_PUNCT_STEM / "model.int8.onnx").write_bytes(b"x")
+    (models / "Hy-MT3-1.8B-Q4_K_M.gguf").write_bytes(b"x")
     assert ms._models_missing_for_captions({}, lc) == []
 
 
 def test_marian_checks_hf_cache(empty_caches):
     lc = {"language": "en", "translate_to": "zh", "mt_provider": "marian",
-          "asr_model_dir": "/somewhere", "speaker_id": {"enabled": False}}
+          "asr_model_dir": "/somewhere", "speaker_id": {"enabled": False},
+          "en_punct": False, "refine": False}
     assert len(ms._models_missing_for_captions({}, lc)) == 2
     for repo in ("Helsinki-NLP/opus-mt-zh-en", "Helsinki-NLP/opus-mt-en-zh"):
         snap = (empty_caches / "hf" / ("models--" + repo.replace("/", "--"))
@@ -118,7 +127,8 @@ def test_marian_checks_hf_cache(empty_caches):
 def test_explicit_gguf_path_is_not_announced():
     lc = {"language": "en", "translate_to": "zh", "mt_provider": "hymt",
           "asr_model_dir": "/x", "hymt": {"model_path": "/nope.gguf"},
-          "speaker_id": {"enabled": False}}
+          "speaker_id": {"enabled": False}, "en_punct": False,
+          "refine": False}
     assert ms._models_missing_for_captions({}, lc) == []
 
 
@@ -159,3 +169,11 @@ def test_download_hook_reports_progress(monkeypatch, tmp_path):
     monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: FakeResp())
     ms._caption_download("https://example.invalid/m.gguf", tmp_path / "m.gguf.part")
     assert calls and calls[-1] == ("m.gguf", 4, 4)
+
+
+def test_captions_other_language_announces_nemotron35(empty_caches):
+    lc = {"language": "ja", "translate_to": "zh", "mt_provider": "hymt",
+          "speaker_id": {"enabled": False}}
+    # No English punctuation model and no refine model for Japanese.
+    assert _labels(ms._models_missing_for_captions({}, lc)) == [
+        "Nemotron 3.5 ASR 0.6B", "Hy-MT3 1.8B"]

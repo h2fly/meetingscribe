@@ -288,3 +288,67 @@ class TestUntranslatedGroups:
             mode = r.render(groups)
             assert i <= 1 or mode != "full"   # 1 group: nothing untouched to keep
             assert_matches_full_rebuild(view, groups)
+
+
+# ── follow_ui: live pane behaviour ────────────────────────────────────────────
+
+class TestFollowUi:
+    def _pane(self, qapp):
+        from PyQt6.QtCore import Qt
+        view = QTextBrowser()
+        view.resize(300, 120)
+        view.show()
+        return view, ms._CaptionDocRenderer(view, follow_ui=True), Qt
+
+    def _spin(self, qapp, ms_=400):
+        import time
+        end = time.time() + ms_ / 1000
+        while time.time() < end:
+            qapp.processEvents()
+
+    def test_scrollbar_hidden_while_following(self, qapp):
+        view, r, Qt = self._pane(qapp)
+        groups = []
+        for i in range(30):
+            groups.append(group(i))
+            r.render(list(groups))
+            self._spin(qapp, 30)
+        assert view.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+
+    def test_scrolling_up_shows_scrollbar_and_keeps_place(self, qapp):
+        view, r, Qt = self._pane(qapp)
+        groups = [group(i) for i in range(40)]
+        r.render(groups)
+        self._spin(qapp)
+        sb = view.verticalScrollBar()
+        sb.setValue(10)                       # the user scrolls back
+        assert view.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        r.render(groups + [group(40)])
+        self._spin(qapp)
+        assert sb.value() == 10               # not yanked to the bottom
+        sb.setValue(sb.maximum())             # back to the newest line
+        assert view.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+
+    def test_small_growth_rolls_up_and_lands_on_bottom(self, qapp):
+        view, r, Qt = self._pane(qapp)
+        groups = [group(i) for i in range(20)]
+        r.render(groups)
+        self._spin(qapp)
+        sb = view.verticalScrollBar()
+        before = sb.value()
+        r.render(groups + [group(20)])
+        assert sb.value() == before          # starts where the eye was
+        self._spin(qapp)
+        assert sb.value() == sb.maximum()    # and ends pinned
+
+    def test_rerender_mid_roll_stays_pinned(self, qapp):
+        view, r, Qt = self._pane(qapp)
+        groups = [group(i) for i in range(20)]
+        r.render(groups)
+        self._spin(qapp)
+        r.render(groups + [group(20)])
+        self._spin(qapp, 40)                  # roll-up still running
+        r.render(groups + [group(20), group(21)])
+        self._spin(qapp)
+        sb = view.verticalScrollBar()
+        assert sb.value() == sb.maximum()

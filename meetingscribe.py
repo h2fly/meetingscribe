@@ -61,7 +61,7 @@ meetingscribe.py — 录音 → 转写 → 校对 → 纪要/面试总结/分享
   python3 meetingscribe.py config --set polish_max_workers=5   # 校对并发数，0=自动(max(4, cpu//2))
 
 ━━━ 各环节 provider 可选值 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-  --transcribe-provider    funasr（默认，本地）| openai | gemini
+  --transcribe-provider    auto（默认，本地 SenseVoice：Apple 芯片用 GPU）| sensevoice_mlx | sensevoice | funasr | openai | gemini
   --polish-provider        codex_proxy（默认）| claude | openai | gemini
   --meeting-notes-provider codex_proxy（默认）| claude | openai | gemini
 
@@ -77,6 +77,7 @@ meetingscribe.py — 录音 → 转写 → 校对 → 纪要/面试总结/分享
 import argparse
 import atexit
 import collections
+import concurrent.futures
 import copy
 import html
 import json
@@ -84,8 +85,10 @@ import math
 import os
 import queue
 import re
+import shutil
 import signal
 import sys
+import tempfile
 import threading
 import time
 import wave
@@ -313,7 +316,7 @@ def _purge_old_logs(log_dir: Path, days: int = 7) -> None:
 
 # ── 配置 ──────────────────────────────────────────────────────────────────────
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 
 # Packaged as MeetingScribe.app (PyInstaller, see packaging/). Inside the
 # bundle the script's own directory is read-only and replaced on every update,
@@ -760,7 +763,7 @@ _PROMPT_DEFAULTS: dict = {
 
 【术语表】以下是本场景常出现的专有名词（转写中与其发音相近的错误词请优先修正为表内写法；表内没有的不要强行替换）：
 {hotwords}
-- 表里的**人名**只用于还原发音高度吻合的整个名字。不要给转写里已经成立的名字补字（「韩磊」不要改成「韩磊磊」），也不要把一串普通词句凑成表里的人名（「下来……继续」不是人名）。拿不准就保留转写原样。
+- 表里的**人名**只用于还原发音高度吻合的整个名字。不要给转写里已经成立的名字补字（「张伟」不要改成「张伟磊」），也不要把一串普通词句凑成表里的人名（「下来……继续」不是人名）。拿不准就保留转写原样。
 
 【本场参会人】以下名单来自日历（可能不全，也可能有人没发言）：
 {roster}
@@ -796,64 +799,7 @@ _PROMPT_DEFAULTS: dict = {
 【文本】
 {transcript}
 """,
-    # ``caption_mt`` drives the live captions' Qwen translation backend
-    # (live_captions.mt_provider = "qwen"). Placeholders (literal
-    # str.replace, same as {transcript} elsewhere): {src_lang} /
-    # {dst_lang} = 中文/英文, {glossary} = 命中的热词术语表指令（可为空）,
-    # {text} = 原文。The Marian / NLLB backends are not prompt-driven and
-    # ignore this template.
-    "caption_mt": """\
-你是专业的同声传译引擎。请把下面这句{src_lang}口语翻译成{dst_lang}，保持口语化、简洁、自然；只输出译文，不要任何解释或标注。{glossary}
-
-【原文】
-{text}
-""",
-    # ``caption_fix_mt`` is the combined ASR-correction + translation
-    # prompt for the Qwen caption backend (used for FINALIZED lines when
-    # live_captions.qwen.correct is on; partials keep using caption_mt).
-    # Placeholders: {src_lang} / {dst_lang} (中文/英文), {glossary}（术语表
-    # 指令，可为空）, {context}（前几句定稿字幕，语境用）, {text}（原文）。
-    # Output contract parsed by `_parse_fix_mt`: two lines 修正：/翻译：.
-    "caption_fix_mt": """\
-你是实时字幕的校对与同声传译引擎。输入是一句{src_lang}流式语音识别结果，可能有同音字错误或残缺的英文单词。
-规则：
-- 只修正确定的识别错误（同音字、残缺英文词），修正后的词要与原词发音相近；不确定的保持原样；不改写语义、不增删内容、不替换人名
-- 「修正」行必须仍是{src_lang}（修正后的完整原文，不是翻译，不能丢掉任何分句）；「翻译」行才是{dst_lang}译文，口语化、简洁
-{glossary}
-上文语境（仅供理解，不要输出）：
-{context}
-
-输出格式示例（严格两行，无其他内容）：
-修正：预算下周才能确认，我们先把接口文档写完
-翻译：The budget won't be confirmed until next week; let's finish the API docs first.
-
-【原文】
-{text}
-""",
-    # ``caption_fix_mt_strict`` is the zero-shot twin of ``caption_fix_mt``,
-    # used when GBNF grammar is active (live_captions.qwen.grammar, default
-    # on): the two-line contract is then enforced by the llama.cpp decoder,
-    # so the format example can go away — and it should, because a 1.5B model
-    # copies example wording into its own output (measured failure mode) and
-    # few-shot prompting underperforms zero-shot at this size. Same
-    # placeholders and same `_parse_fix_mt` output contract as caption_fix_mt,
-    # which stays in use when the grammar can't be built (older
-    # llama-cpp-python) — there the example is what keeps the format honest.
-    "caption_fix_mt_strict": """\
-你是实时字幕的校对与同声传译引擎。输入是一句{src_lang}流式语音识别结果，可能有同音字错误或残缺的英文单词。
-规则：
-- 只修正确定的识别错误（同音字、残缺英文词），修正后的词要与原词发音相近；不确定的保持原样；不改写语义、不增删内容、不替换人名
-- 「修正」行必须仍是{src_lang}（修正后的完整原文，不是翻译，不能丢掉任何分句）；「翻译」行才是{dst_lang}译文，口语化、简洁
-{glossary}
-上文语境（仅供理解，不要输出）：
-{context}
-
-先输出「修正：」行，再输出「翻译：」行；两行之外不要输出任何内容。
-
-【原文】
-{text}
-""",
-    # ``caption_mt_hymt`` drives the HY-MT1.5 caption backend
+    # ``caption_mt_hymt`` drives the HY-MT caption backend (Hy-MT3-1.8B)
     # (live_captions.mt_provider = "hymt"). It is Tencent's own ZH<=>XX
     # template from the model card, kept close to verbatim: HY-MT is a
     # translation model trained on exactly that wording, not a chat model
@@ -908,6 +854,10 @@ _PROMPT_DEFAULTS: dict = {
 编号 ||| 修正后的原文 ||| 译文
 """,
     # ``goal_enrich`` turns a one-line user goal ("提取客户提到的所有需求")
+    # System prompt for an isolated `claude -p` call (`llm.claude.isolated`):
+    # replaces Claude Code's own agent system prompt, which is written for a
+    # coding agent and is irrelevant to polishing or summarising text.
+    "llm_system": "你是一个文本处理助手。严格按照用户消息里的要求处理其中的文字，只输出要求的结果，不要寒暄、解释或加任何前后缀。",
     # into a full instruction prompt for the custom-goal pipeline (GUI 「自定义
     # 目标」 → 「AI 生成 Prompt」). Placeholders: {name} (the goal's title),
     # {goal} (the user's own description). The reply is stored, editable, as
@@ -953,9 +903,15 @@ _PROMPT_DEFAULTS: dict = {
 {hotwords}
 - 术语表是**拼写参照，不是本场人员名单**：里面的人名大多与本场无关，不要用表里的名字去补全转写中没出现的人。
 
+【本场信息】录音时间来自录音文件；名称、日程时间、地点来自本场关联的日程（没有关联日程时不出现）：
+{meeting}
+- 用于概要里的名称和时间，并把转写里的相对日期（「明天」「下周三」「20 号」）换算成具体日期（如「11 月 4 日」）；名称也提示了本场的主题范围。
+- 这只是登记信息，不代表实际讨论了什么：内容一律以转写为准，不要把日程标题当成会上的结论。
+
 【本场参会人】以下名单来自本场关联的日程（可能不全；显示为「（无）」时表示没有关联日程）：
 {roster}
 - 名单是参会人，不是发言人：不要因为某人在名单里就把话或事项归到他头上。
+- 转写里的 [说话人N] 来自声纹聚类：同一个 N 是同一个人，不同 N 是不同的人，不要合并。只有能从转写本身确认某个 [说话人N] 是名单中的谁（自我介绍、被别人直呼其名并接话、被点名后发言）时，才把他的发言、认领或被指派的事项写到这个人名下；确认不了就保留「说话人N」，**不要猜**。
 
 【背景资料】以下内容来自本场日程关联的文档，仅供理解背景、对齐术语和人名：
 {context}
@@ -992,14 +948,20 @@ callout 语法示例（每节只用一个 callout：标记行 + 列表条目，�
 
 【术语表】本场景的专有名词（转写里与之发音或拼写相近的词请统一成表内写法；表内没有的不要强行替换）：
 {hotwords}
-- 术语表是**拼写参照，不是本场人员名单**：里面的人名大多与本场无关。不要用表里的名字去补全转写中没出现的人，也不要给转写里已经成立的名字补字（「韩磊」→「韩磊磊」）。
+- 术语表是**拼写参照，不是本场人员名单**：里面的人名大多与本场无关。不要用表里的名字去补全转写中没出现的人，也不要给转写里已经成立的名字补字（「张伟」→「张伟磊」）。
+
+【本场信息】录音时间来自录音文件；名称、日程时间、地点来自本场关联的日程（没有关联日程时不出现）：
+{meeting}
+- 用于概要里的名称和时间，并把转写里的相对日期（「明天」「下周三」「20 号」）换算成具体日期（如「11 月 4 日」）；名称也提示了本场的主题范围。
+- 这只是登记信息，不代表实际讨论了什么：内容一律以转写为准，不要把日程标题当成会上的结论。
 
 【本场参会人】以下名单来自本场关联的日程（可能不全，也可能有人没发言；显示为「（无）」时表示没有关联日程，本节规则忽略）：
 {roster}
 - 行动项的负责人一般应出自这份名单。
 - 也确实存在名单外的人被安排事项的情况：只要转写里明确点到了这个人，就照写他的名字，并在负责人后注明「（非参会人，会上被提及）」。
 - 名单是参会人，不是发言人：不要因为某人在名单里就给他安排事项，更不要因为名单有 N 个人就凑出 N 个负责人。
-- 名单内外都对不上，或转写没有明确指派时，负责人写「待确认」。
+- 转写里的 [说话人N] 来自声纹聚类：同一个 N 是同一个人，不同 N 是不同的人，不要合并。只有能从转写本身确认某个 [说话人N] 是名单中的谁（自我介绍、被别人直呼其名并接话、被点名后发言）时，才把他的发言、认领或被指派的事项写到这个人名下；确认不了就保留「说话人N」，**不要猜**。
+- 名单内外都对不上，或转写没有明确指派时，负责人写「待确认」。能看出是转写里哪位 [说话人N] 认领或被指派的，写成「待确认（说话人N）」，方便对照转写核实。
 
 术语与不确定标记：
 - 转写里的【？】是上一步校对没能确定的内容。只要结合术语表、上下文或转写其他位置的写法能够确定，就直接写确定的写法并**删掉【？】**；只有确实无法确定的才保留标记。
@@ -1046,14 +1008,20 @@ Sourcing and ownership of action items (the easiest section to get wrong — fol
 
 [Glossary] Domain terms for this session. Normalise transcript words that are near-homophones or misspellings of a glossary entry to the glossary spelling; do not force-replace anything absent from the list:
 {hotwords}
-- The glossary is a **spelling reference, not a roster for this session** — most of the names in it have nothing to do with this meeting. Never use a glossary name to fill in a person the transcript does not mention, and never extend a name the transcript already states (韩磊 → 韩磊磊).
+- The glossary is a **spelling reference, not a roster for this session** — most of the names in it have nothing to do with this meeting. Never use a glossary name to fill in a person the transcript does not mention, and never extend a name the transcript already states (张伟 → 张伟磊).
+
+[Session info] The recording time comes from the audio file; title, scheduled time and location come from the linked calendar event (absent when no event was linked):
+{meeting}
+- Use it for the title and time in the overview, and to turn relative dates in the transcript ("tomorrow", "next Wednesday", "the 20th") into concrete dates (e.g. "4 November"); the title also hints at the session's scope.
+- It is registration info only, not what was discussed: content always comes from the transcript — never present the event title as something decided in the session.
 
 [Attendees] The list below comes from the calendar event linked to this session (it may be incomplete, and some invitees may never have spoken; when it reads "（无）" there is no linked event and this section does not apply):
 {roster}
 - An action item's owner should normally come from this list.
 - People outside the list do occasionally get assigned something: where the transcript clearly names such a person, keep their name and append "（非参会人，会上被提及）" after it.
 - The list is attendees, not speakers: never assign work to someone merely because they are on it, and never manufacture N owners because the list has N people.
-- When nobody on or off the list can be settled on, and where the transcript makes no explicit assignment, write "TBD".
+- [说话人N] labels come from voice-print clustering: the same N is one person and different N are different people — never merge them. Only when the transcript itself establishes which attendee a [说话人N] is (a self-introduction, being addressed by name and answering, speaking right after being called on) attribute their statements, and what they claimed or were assigned, to that person; otherwise keep 说话人N — do not guess.
+- When nobody on or off the list can be settled on, and where the transcript makes no explicit assignment, write "TBD". Where the transcript shows which [说话人N] claimed or was given it, write "TBD (说话人N)" so it can be checked against the transcript.
 
 Terminology and uncertainty markers:
 - 【？】 in the transcript marks something the proofreading step could not confirm. Wherever the glossary, the surrounding context, or another passage settles it, write the confirmed form and **drop the marker**; keep 【？】 only where it genuinely stays unresolved.
@@ -1108,11 +1076,17 @@ callout 语法示例（每节只用一个 callout：标记行 + 列表条目，�
 
 【术语表】本场景的专有名词（转写里与之发音或拼写相近的词请统一成表内写法；表内没有的不要强行替换）：
 {hotwords}
-- 术语表是**拼写参照，不是本场人员名单**：里面的人名大多与本场无关。不要用表里的名字去补全转写中没出现的人，也不要给转写里已经成立的名字补字（「韩磊」→「韩磊磊」）。
+- 术语表是**拼写参照，不是本场人员名单**：里面的人名大多与本场无关。不要用表里的名字去补全转写中没出现的人，也不要给转写里已经成立的名字补字（「张伟」→「张伟磊」）。
+
+【本场信息】录音时间来自录音文件；名称、日程时间、地点来自本场关联的日程（没有关联日程时不出现）：
+{meeting}
+- 用于概要里的名称和时间，并把转写里的相对日期（「明天」「下周三」「20 号」）换算成具体日期（如「11 月 4 日」）；名称也提示了本场的主题范围。
+- 这只是登记信息，不代表实际讨论了什么：内容一律以转写为准，不要把日程标题当成会上的结论。
 
 【本场参会人】以下名单来自本场关联的日程（可能不全，也可能有人没发言；显示为「（无）」时表示没有关联日程，本节规则忽略）：
 {roster}
-- 只用来核对人名写法。不要因为某人在名单里，就把转写里没有的发言、观点或事项安到他头上。
+- 用来核对人名写法，以及按下一条把 [说话人N] 对应到具体的人。不要因为某人在名单里，就把转写里没有的发言、观点或事项安到他头上。
+- 转写里的 [说话人N] 来自声纹聚类：同一个 N 是同一个人，不同 N 是不同的人，不要合并。只有能从转写本身确认某个 [说话人N] 是名单中的谁（自我介绍、被别人直呼其名并接话、被点名后发言）时，才把他的发言、认领或被指派的事项写到这个人名下；确认不了就保留「说话人N」，**不要猜**。
 
 术语与不确定标记：
 - 转写里的【？】是上一步校对没能确定的内容。只要结合术语表、上下文或转写其他位置的写法能够确定，就直接写确定的写法并**删掉【？】**；只有确实无法确定的才保留标记。技术分享里的通用词（Redis、VPN、CI、GitHub、prompt、endpoint 等）不需要标记。
@@ -1170,11 +1144,17 @@ Speaker-attribution rules:
 
 [Glossary] Domain terms for this session. Normalise transcript words that are near-homophones or misspellings of a glossary entry to the glossary spelling; do not force-replace anything absent from the list:
 {hotwords}
-- The glossary is a **spelling reference, not a roster for this session** — most of the names in it have nothing to do with this session. Never use a glossary name to fill in a person the transcript does not mention, and never extend a name the transcript already states (韩磊 → 韩磊磊).
+- The glossary is a **spelling reference, not a roster for this session** — most of the names in it have nothing to do with this session. Never use a glossary name to fill in a person the transcript does not mention, and never extend a name the transcript already states (张伟 → 张伟磊).
+
+[Session info] The recording time comes from the audio file; title, scheduled time and location come from the linked calendar event (absent when no event was linked):
+{meeting}
+- Use it for the title and time in the overview, and to turn relative dates in the transcript ("tomorrow", "next Wednesday", "the 20th") into concrete dates (e.g. "4 November"); the title also hints at the session's scope.
+- It is registration info only, not what was discussed: content always comes from the transcript — never present the event title as something decided in the session.
 
 [Attendees] The list below comes from the calendar event linked to this session (it may be incomplete, and some invitees may never have spoken; when it reads "（无）" there is no linked event and this section does not apply):
 {roster}
-- Use it only to get name spellings right. Never attribute a statement, an opinion or a task to someone just because they appear on it.
+- Use it to get name spellings right, and to map [说话人N] to a person as the next point describes. Never attribute a statement, an opinion or a task to someone just because they appear on it.
+- [说话人N] labels come from voice-print clustering: the same N is one person and different N are different people — never merge them. Only when the transcript itself establishes which attendee a [说话人N] is (a self-introduction, being addressed by name and answering, speaking right after being called on) attribute their statements, and what they claimed or were assigned, to that person; otherwise keep 说话人N — do not guess.
 
 Terminology and uncertainty markers:
 - 【？】 in the transcript marks something the proofreading step could not confirm. Wherever the glossary, the surrounding context, or another passage settles it, write the confirmed form and **drop the marker**; keep 【？】 only where it genuinely stays unresolved. Everyday technical vocabulary (Redis, VPN, CI, GitHub, prompt, endpoint …) needs no marker.
@@ -1215,11 +1195,17 @@ callout 语法示例（每节只用一个 callout：标记行 + 内容，每行�
 
 【术语表】本场景的专有名词（转写里与之发音或拼写相近的词请统一成表内写法；表内没有的不要强行替换）：
 {hotwords}
-- 术语表是**拼写参照，不是本场人员名单**：里面的人名大多与本场无关。不要用表里的名字去补全转写中没出现的人，也不要给转写里已经成立的名字补字（「韩磊」→「韩磊磊」）。
+- 术语表是**拼写参照，不是本场人员名单**：里面的人名大多与本场无关。不要用表里的名字去补全转写中没出现的人，也不要给转写里已经成立的名字补字（「张伟」→「张伟磊」）。
+
+【本场信息】录音时间来自录音文件；名称、日程时间、地点来自本场关联的日程（没有关联日程时不出现）：
+{meeting}
+- 用于概要里的名称和时间，并把转写里的相对日期（「明天」「下周三」「20 号」）换算成具体日期（如「11 月 4 日」）；名称也提示了本场的主题范围。
+- 这只是登记信息，不代表实际讨论了什么：内容一律以转写为准，不要把日程标题当成会上的结论。
 
 【本场参会人】以下名单来自本场关联的日程（可能不全，也可能有人没发言；显示为「（无）」时表示没有关联日程，本节规则忽略）：
 {roster}
-- 只用来核对人名写法。不要因为某人在名单里，就把转写里没有的发言、观点或事项安到他头上。
+- 用来核对人名写法，以及按下一条把 [说话人N] 对应到具体的人。不要因为某人在名单里，就把转写里没有的发言、观点或事项安到他头上。
+- 转写里的 [说话人N] 来自声纹聚类：同一个 N 是同一个人，不同 N 是不同的人，不要合并。只有能从转写本身确认某个 [说话人N] 是名单中的谁（自我介绍、被别人直呼其名并接话、被点名后发言）时，才把他的发言、认领或被指派的事项写到这个人名下；确认不了就保留「说话人N」，**不要猜**。
 
 术语与不确定标记：
 - 转写里的【？】是上一步校对没能确定的内容。只要结合术语表、上下文或转写其他位置的写法能够确定，就直接写确定的写法并**删掉【？】**；只有确实无法确定的才保留标记。
@@ -1263,11 +1249,17 @@ Callout syntax example (one callout per section: marker line + content, every li
 
 [Glossary] Domain terms for this session. Normalise transcript words that are near-homophones or misspellings of a glossary entry to the glossary spelling; do not force-replace anything absent from the list:
 {hotwords}
-- The glossary is a **spelling reference, not a roster for this session** — most of the names in it have nothing to do with this session. Never use a glossary name to fill in a person the transcript does not mention, and never extend a name the transcript already states (韩磊 → 韩磊磊).
+- The glossary is a **spelling reference, not a roster for this session** — most of the names in it have nothing to do with this session. Never use a glossary name to fill in a person the transcript does not mention, and never extend a name the transcript already states (张伟 → 张伟磊).
+
+[Session info] The recording time comes from the audio file; title, scheduled time and location come from the linked calendar event (absent when no event was linked):
+{meeting}
+- Use it for the title and time in the overview, and to turn relative dates in the transcript ("tomorrow", "next Wednesday", "the 20th") into concrete dates (e.g. "4 November"); the title also hints at the session's scope.
+- It is registration info only, not what was discussed: content always comes from the transcript — never present the event title as something decided in the session.
 
 [Attendees] The list below comes from the calendar event linked to this session (it may be incomplete, and some invitees may never have spoken; when it reads "（无）" there is no linked event and this section does not apply):
 {roster}
-- Use it only to get name spellings right. Never attribute a statement, an opinion or a task to someone just because they appear on it.
+- Use it to get name spellings right, and to map [说话人N] to a person as the next point describes. Never attribute a statement, an opinion or a task to someone just because they appear on it.
+- [说话人N] labels come from voice-print clustering: the same N is one person and different N are different people — never merge them. Only when the transcript itself establishes which attendee a [说话人N] is (a self-introduction, being addressed by name and answering, speaking right after being called on) attribute their statements, and what they claimed or were assigned, to that person; otherwise keep 说话人N — do not guess.
 
 Terminology and uncertainty markers:
 - 【？】 in the transcript marks something the proofreading step could not confirm. Wherever the glossary, the surrounding context, or another passage settles it, write the confirmed form and **drop the marker**; keep 【？】 only where it genuinely stays unresolved.
@@ -1297,11 +1289,20 @@ DEFAULT_CONFIG = {
     "polish_chunk_size": 3000,
     # 校对并发数（同时调用 LLM 的块数），0 = 自动(max(4, cpu核数/2))
     "polish_max_workers": 4,
+    # 所有校对块同时就绪时（开了区分说话人，或对已有原稿重新校对）的并发数
+    # 见 _polish_workers。2026-12-15 实测 132 分钟会议 25 块：6 路 138.6 s，
+    # 10 路 83.8 s，claude 进程峰值 0.86 → 1.49 GB（纯文本调用，单个约 150 MB）
+    "polish_burst_workers": 10,
+    # 纪要不等校对：转写一结束就用原稿生成纪要，和校对同时跑（见 _EarlyNotes）
+    "notes_overlap_polish": False,
     # ── 运行模式 ──────────────────────────────────────────────────────────
     # meeting（会议纪要）| interview（面试总结）
     "mode": "meeting",
     # ── 各环节 provider ───────────────────────────────────────────────────
-    "transcribe_provider": "funasr",
+    # auto = Apple 芯片用 SenseVoice（GPU / MLX），其他用 SenseVoice（CPU）；
+    # 开了说话人区分（stt.funasr.spk_model）时用 funasr。
+    # 也可写死：sensevoice_mlx | sensevoice | funasr | openai | gemini
+    "transcribe_provider": "auto",
     "polish_provider": "codex_proxy",
     "meeting_notes_provider": "codex_proxy",
     # LLM provider preference. Codex proxy is the normal primary; Claude is
@@ -1315,35 +1316,69 @@ DEFAULT_CONFIG = {
         # 识别链路只有一条：sherpa-onnx 流式 zipformer（中英双语）+ opus-mt 翻译，
         # 定稿行再用离线 FunASR 大模型做 refine 二次校验。原来的「准确模式」
         # （FunASR 流式 2pass + NLLB）已移除——它的流式模型是纯中文的，英文会话
-        # 上明显更差，而它的 NLLB 翻译仍可通过 mt_provider="nllb" 单独选用。
-        # 会议主要语言，决定流式识别模型：
-        #   "en" = NVIDIA Nemotron Speech Streaming EN 0.6B（自带大小写和标点，英文远好于 zipformer）
-        #   "zh" = 流式 zipformer 中英双语 + FunASR refine（中文会议用）
+        # 上明显更差。
+        # 会议主要语言（录音页「识别」下拉框可切换），按 asr_models 选流式识别模型。
+        # "en" / "zh" 有完整流程（标点、二次识别、复核）；其他语言（ja ko fr de es pt it ru
+        # ar hi th vi nl pl tr uk sv da nb fi cs el he hu ro bg hr sk sl et lv lt）
+        # 只识别 + 翻译，翻译仅 mt_provider="hymt" 支持，其他翻译引擎下不翻译。
         "language": "en",
-        # 实时翻译的目标语言："zh" / "en" / "off"（不翻译）。留空 = 识别语言的另一种。
+        # 实时翻译的目标语言："zh" / "en" / "off"（不翻译）。留空 = 中文会议译成英文，其他译成中文。
         # 目标与识别语言相同时整场不翻译（也不加载翻译模型）；双语识别里已是目标语言的行跳过。
         "translate_to": "",
-        # en 模式的编码器分块（80 / 160 / 560 / 1120 ms，各是一个独立导出的模型）：
-        # 越大越准、出字越晚。NVIDIA 公布 WER：8.43 / 7.67 / 7.07 / 6.93 %。
-        "en_chunk_ms": 560,
-        # zh 模式的流式模型："paraformer"（默认，中英双语，叠字少、英文术语认得出）/
-        # "zipformer-2025"（纯中文，中文更准但几乎认不出英文词）/ "zipformer-2025-xlarge"
-        # （同上，更大更慢）/ "zipformer-2023"（旧的双语模型，远场叠字严重）。首次使用自动下载。
-        "zh_model": "paraformer",
+        # 每种会议语言用哪个流式识别模型（首次使用自动下载）。键是语言代码，"other" = 没有
+        # 单独配置的其他语言；可以加单独的键，如 "ja": "nemotron-3.5-560ms"。可选模型：
+        #   "nemotron-en-80ms" / "-160ms" / "-560ms" / "-1120ms"：纯英文 Nemotron Speech EN
+        #   "nemotron-3.5-80ms" / "-160ms" / "-320ms" / "-560ms" / "-1120ms"：多语言 Nemotron 3.5
+        #     （需要 sherpa-onnx >= 2.0）
+        #   "paraformer"：流式 Paraformer 中英双语（叠字少、英文术语认得出）
+        #   "zipformer-2025" / "zipformer-2025-xlarge"：纯中文，几乎认不出英文词；
+        #   "zipformer-2023"：旧的双语模型，远场叠字严重
+        # 分块越小出字越早、越耗 CPU。一段 2.5 分钟英文录音实测 WER：nemotron-en-560ms 1.4%，
+        # nemotron-3.5 的 560/320/160ms 为 2.6/2.3/2.8%，出字时间相差都在 0.15 s 内。
+        "asr_models": {
+            "en": "nemotron-en-560ms",
+            "zh": "paraformer",
+            "other": "nemotron-3.5-320ms",
+        },
+        # nemotron-3.5 的识别语言：留空 = 自动检测（默认；英文实测比锁定 "en" 略准）；
+        # "session" = 锁定为当前会议语言；也可直接填 "ja" / "fr" 等。其他模型忽略此项。
+        "nemotron_language": "",
         "asr_model_dir": "",       # 留空 = 按 language 首次使用时自动下载；填了则无视 language
         "mt_zh_en": "Helsinki-NLP/opus-mt-zh-en",
         "mt_en_zh": "Helsinki-NLP/opus-mt-en-zh",
-        "refine": True,            # 句子定稿后用离线 FunASR 大模型后台二次校验并替换
+        "refine": True,            # 句子定稿后后台用整句模型再识别一遍（补标点、纠错）并替换
+        # 二次识别用哪个模型：
+        #   "sensevoice"（默认）：sherpa-onnx SenseVoice-Small int8，约 230 MB，自带标点，
+        #     不需要 PyTorch。实测（中文会议 19 句 × 6 秒）：加载 0.5 s、内存 +0.45 GB、
+        #     每句 0.13 s / CPU 0.26 s；准确率与 FunASR 互有胜负。不支持热词：3 场会议
+        #     各 5 分钟里热词命中 8 次，FunASR 带热词 12 次、不带 9 次。
+        #   "funasr"：原来的 paraformer-zh + ct-punc（PyTorch），加载 36 s、内存 +2.3 GB、
+        #     每句 1.6 s / CPU 1.75 s；支持热词。
+        # 只影响实时字幕；录音结束后的整场转写仍用 stt.funasr。
+        # 英文（language: "en"）只用 sensevoice 做二次识别，且不整行替换：以流式结果为底，
+        # 逐词合并（`_merge_en_refine`）——只采纳被截断词的补全（disas → disasters）、
+        # 普通词的更正和句中漏掉的词；人名、全大写缩写（AWS）和热词保留流式写法，
+        # 因为直接整行替换时 SenseVoice 会把 AWS 认成 "A"、Camus 认成 "Camu"。
+        # 实测（60 秒英文录音 × 8 种分块对齐）：WER 6.0% → 2.2%，每行约 0.4-0.8 s。
+        # 选 "funasr" 时英文不做二次识别（paraformer-zh 是中文模型）。
+        "refine_engine": "sensevoice",
+        "sensevoice_threads": 2,
         # 二次校验的最大排队段数（每段约 1.0-1.4 秒）。语速快时超出的段
         # 直接跳过——迟到几十秒的修正没有价值，还会拖住后面的段。
         "refine_max_backlog": 3,
-        "partial_interval_ms": 500,  # 进行中字幕的最小刷新间隔（调大 = 更稳定不闪跳）
+        # 进行中字幕的最小刷新间隔。实测（英文会议 150 秒回放）：500 → 200 ms，
+        # 出字延迟中位 0.53 → 0.36 s、P90 0.99 → 0.69 s；翻译调用次数不变，
+        # 配合面板「只上滚不下掉」后跳动为 0。
+        "partial_interval_ms": 200,
+        # 英文定稿行加标点（sherpa-onnx 英文标点模型，约 30 MB，首次自动下载；
+        # 每行约 7 ms）。英文流式识别几乎不出标点，中文行的标点来自 refine。
+        "en_punct": True,
         # 进行中那一行的实时翻译。只在「刚说完一句」或「新增够多文字且距上次够久」时才翻，
         # 否则译文工作量的九成都花在定稿后就被替换的预览上。false = 只翻定稿行（最省电）。
         "partial_mt": True,
         "partial_mt_min_interval_ms": 2500,
         "partial_mt_min_chars": 40,   # 中文按 2 计
-        # 录音结束后空闲多少分钟释放翻译模型（HY-MT / Qwen，约 1.2 GB）；
+        # 录音结束后空闲多少分钟释放翻译模型（Hy-MT，约 1.4 GB）；
         # 下次录音重新加载不到 1 秒。0 = 一直常驻。
         "release_idle_minutes": 10,
         # 断句（端点检测）阈值，直接透传给 sherpa。这是「字幕碎不碎」的唯一旋钮：
@@ -1369,7 +1404,11 @@ DEFAULT_CONFIG = {
         # 显示层段落合并：相邻两句定稿间隔 ≤ 此毫秒数时合并为同一段显示
         # （只影响展示，不影响识别/翻译数据）。0 = 不合并。
         "merge_gap_ms": 30000,     # 段落只在说话人切换时断开；这是长静音的安全阀
-        "merge_max_chars": 800,    # 一段最长多少字（防止独白变成无限长的一段）
+        # 同一个人连续说话时，一段最多几句；到了上限，在下一个句号处另起一段
+        # （不会把一句话切成两半）。0 = 不按句数分段。
+        "paragraph_max_sentences": 8,
+        # 一段最长多少字：到了也是在句子结束处另起一段；没有标点时到 2 倍强制分段。
+        "merge_max_chars": 1600,
         # 字幕面板回看时长（分钟）：滚轮往上翻能看到最近这么久的字幕。
         # 按时间保留，与语速无关；0 = 不按时间淘汰（只受 history_max 限制）。
         "history_minutes": 180,
@@ -1389,7 +1428,10 @@ DEFAULT_CONFIG = {
         # 知道三句前的「拆特ops」和现在的「ChatOps」是同一个词。
         # 代价：每 interval_minutes 一次 LLM 调用（录音期间）。
         "review": {
-            "enabled": True,
+            # 默认关闭：一次调用 18~40 秒，改到的是 30~60 秒前已经读过的句子，
+            # 字幕面板会在读者眼前上下跳。实时字幕只修正正在说的这一句（同
+            # Google Meet）；需要跨句纠错时再手动打开。
+            "enabled": False,
             # 滑动窗口：每积累 trigger_lines 句新定稿，就复核最近 window_lines 句。
             # 一句会被看 ceil(5/2)=3 次，每次都带着更多「它后面说了什么」——
             # 很多句子只有靠后两句才能判断对错。
@@ -1422,11 +1464,11 @@ DEFAULT_CONFIG = {
             "provider": "",          # 留空 = 用 polish_provider
         },
         # 声纹识别（独立线程）：定稿后用 cam++ 提取 192 维声纹（约 60ms），
-        # 在线聚类。两个声道一视同仁——会议室里几个人共用一支麦克风也能分开，
+        # 在线聚类，每 recluster_secs 整体重新聚类一次。两个声道一视同仁——会议室里几个人共用一支麦克风也能分开，
         # 所有人统一编号为「说话人1/2/3」，声道只决定标签颜色（蓝=我方一侧）。
         "speaker_id": {
             "enabled": True,
-            "model": "cam++",      # iic/speech_campplus_sv_zh-cn_16k-common（约 27MB，首次自动下载）
+            "model": "cam++",      # 3D-Speaker cam++ 的 sherpa-onnx 版（约 28 MB，首次自动下载）
             "threshold": 0.5,      # 余弦相似度阈值：调低=更容易并成同一个人，调高=更容易分裂
             "max_speakers": 8,     # 上限；超出后新声音并入最近的已知说话人
             "min_secs": 1.0,       # 短于此长度的片段不做声纹（太短不可靠）
@@ -1436,53 +1478,29 @@ DEFAULT_CONFIG = {
             # 声音被并进已有说话人。未达标的行先不打标签，等第 2 段到达时
             # 回溯补发——真人只是晚几秒拿到标签，不会拿不到。
             "min_segments": 2,
+            # 每隔多少秒把本场所有声纹整体重新聚类一次，改正早先分错的标签（0 = 关闭）
+            "recluster_secs": 180,
+            "recluster_threshold": 0.3,  # 重新聚类的余弦距离阈值，同录音后的 stt.sensevoice.diarize_threshold
             "max_backlog": 3,      # 排队上限，超出的片段跳过识别
         },
-        # 仅在 mt_provider="nllb" 时使用
-        "nllb": {
-            "mt_model": "facebook/nllb-200-distilled-600M",
-            "mt_int8": True,       # 动态 int8 量化（CPU 提速 2-4 倍，质量损失极小）
-        },
-        # 字幕翻译引擎（方案 C）：qwen = 本地 Qwen 小模型（llama.cpp/GGUF），
-        # 命中 stt.funasr.hotword 的术语会作为术语表注入翻译 prompt（译文保留原样）；
-        # 不可用（未装 llama-cpp-python / 模型下载失败）时自动回退到 default。
-        # marian（默认）/ nllb = 指定 MT 模型（实测两者在术语上互有胜负，
-        # NLLB 慢 6-8 倍）。default 等同 marian。
-        # 注意：英文源句上 1.5B 的 qwen 经常把「翻译」行吐回英文（实测 4 句中 3
-        # 句），英文会议建议用 marian / nllb。
-        "mt_provider": "qwen",
+        # 字幕翻译引擎：hymt（默认）= 腾讯 Hy-MT 专用翻译模型（llama.cpp/GGUF），
+        # 中英互译忠实，也是唯一能翻译中英以外语言的引擎，加载失败时自动回退到
+        # marian；marian = opus-mt，最快但质量差、长句会被截断。default 等同 marian。
+        # qwen / nllb 已于 2026-12 移除（实测都不如 Hy-MT3），旧配置里的这两个值
+        # 读入时按 hymt 处理。
+        "mt_provider": "hymt",
         # 按句翻译：一行按句末标点切开逐句翻译并缓存，未说完时只需翻最后半句，
-        # 定稿时复用已译好的句子。只作用于 marian / nllb / hymt（qwen 的纠错
-        # 路径需要整行）。
+        # 定稿时复用已译好的句子。
         "mt_sentence_split": True,
-        "qwen": {
-            "model_repo": "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
-            "model_file": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
-            "model_path": "",      # 本地 GGUF 路径；留空 = 首次使用时自动下载 model_repo/model_file
-            "n_ctx": 2048,
-            "threads": 0,          # llama.cpp 线程数；0 = 自动
-            # GPU offload 层数：-1 = 全部（macOS Metal，实测 CPU 占用降 ~170 倍
-            # 且快 4 倍；无 GPU 时 llama.cpp 自动回退 CPU）；0 = 强制纯 CPU。
-            "n_gpu_layers": -1,
-            # 定稿行走"纠错+翻译"合并调用（prompts.caption_fix_mt）：
-            # 用前几句上下文 + 热词表修正同音字/残缺英文词，修正结果替换
-            # 字幕行。false = 只翻译不纠错。
-            "correct": True,
-            # GBNF 语法约束（llama.cpp 解码期强制输出格式）。开启时改用
-            # prompts.caption_fix_mt_strict（零样本，无格式示例）——格式由语法
-            # 保证，示例反而会被 1.5B 模型抄进译文。语法不可用（旧版
-            # llama-cpp-python）时自动回退到带示例的 caption_fix_mt。
-            "grammar": True,
-            # 术语表注入上限：只注入本行命中（含发音近似）的热词，最多这么多条。
-            # 整表灌进 prompt（热词可达 100 条）是模型胡乱套用术语的主因。
-            "glossary_max": 12,
-        },
-        # mt_provider="hymt"：腾讯 HY-MT1.5-1.8B 专用翻译模型（GGUF，llama.cpp，
-        # 约 1.1GB，首次自动下载）。只翻译不纠错；命中的热词按模型卡的
+        # mt_provider="hymt"：腾讯 Hy-MT3-1.8B 专用翻译模型（GGUF，llama.cpp，
+        # 约 1.35GB，首次自动下载）。2026-12 在 M2 上用两场会议的 50 句实测：
+        # 明显错误（漏译/加料/译反）从 HY-MT1.5 的约 21 句降到约 4 句，速度相当。
+        # 想换回旧模型：model_repo/model_file 填 tencent/HY-MT1.5-1.8B-GGUF /
+        # HY-MT1.5-1.8B-Q4_K_M.gguf。只翻译不纠错；命中的热词按模型卡的
         # 术语干预模板注入（译文保留原样）。
         "hymt": {
-            "model_repo": "tencent/HY-MT1.5-1.8B-GGUF",
-            "model_file": "HY-MT1.5-1.8B-Q4_K_M.gguf",
+            "model_repo": "tencent/Hy-MT3-1.8B-GGUF",
+            "model_file": "Hy-MT3-1.8B-Q4_K_M.gguf",
             "model_path": "",      # 本地 GGUF 路径；留空 = 自动下载 model_repo/model_file
             "n_ctx": 2048,
             "threads": 0,          # 0 = 自动
@@ -1536,6 +1554,21 @@ DEFAULT_CONFIG = {
     "device_mic": None,
     # ── 语音转文字 provider 配置（含并发参数）─────────────────────────────
     "stt": {
+        # transcribe_provider 为 auto / sensevoice_mlx / sensevoice 时使用
+        "sensevoice": {
+            "language": "auto",         # auto | zh | en | yue | ja | ko
+            "mlx_cache_mb": 256,        # GPU 版 MLX 缓存上限；0 = 不限（20 分钟会议峰值会到 10 GB）
+            "threads": 0,               # CPU 版线程数；0 = 自动（2～4）
+            "max_segment_secs": 20,     # VAD 切句的最长时长（秒）
+            "chunk_secs": 300,          # 每转完这么长的录音就提交一块去校对（秒）
+            # 「区分说话人」开启时：逐句提 cam++ 声纹（约 28 MB，sherpa-onnx），整场聚类。
+            "diarize_threshold": 0.3,   # 余弦距离阈值：调大=更容易并成同一人，调小=分得更细
+            "diarize_max_speakers": 10, # 没有日程时的人数上限；有日程时 = 参会人数 + 1
+            "diarize_segment_secs": 10, # 开启时每句最长秒数（一句里少混进两个人）
+            "diarize_min_secs": 1.5,    # 短于此的句子不提声纹，跟随上一句的说话人
+            "diarize_min_speaker_secs": 20,  # 一个声纹簇总共说不到这么久就并进最像的人（咳嗽、插话）
+            "diarize_threads": 2,
+        },
         "funasr": {
             "workers": 4,               # 并发实例数；0 = 自动（max(2, CPU核数/2)）
             "chunk_secs": 300,          # 超过此时长自动分块并发（秒），0 = 始终串行
@@ -1582,6 +1615,21 @@ DEFAULT_CONFIG = {
         "claude": {
             "type": "claude-cli",
             "model": "",        # e.g. "claude-haiku-4-5-20251001" for faster polish
+            # Run `claude -p` as a plain text call, not as a Claude Code agent
+            # session (`_claude_isolation_args`). Measured 2026-12-15, 6 real
+            # polish chunks in parallel, same model (Opus) and effort: a round
+            # took 80.6 s with the full agent context (~49k input tokens per
+            # call — agent system prompt, tool definitions, CLAUDE.md files,
+            # plugin hook output, MCP tools) and 41.3 s isolated (~9k, i.e.
+            # the prompt itself). It also keeps meeting text out of the
+            # user's Claude Code hooks: a memory plugin had stored 974 polish
+            # prompts in its database.
+            "isolated": True,
+            # Thinking effort passed as `--effort` ("" = the CLI's default).
+            # Isolated calls skip user settings, so this replaces a pinned
+            # effort there. Same 6 chunks: high 41.3 s, medium 34.2 s, low
+            # 18.2 s per round; output quality looked alike at high/medium.
+            "effort": "high",
         },
         # Codex proxy CLI（`codex -p proxy exec`）。实测：简单 prompt 8.8s、
         # 真实 polish 分块 13.0s，与 claude -p 同一量级。答案从 `-o <file>`
@@ -1829,7 +1877,17 @@ def _save_hotword_file(hotword: str, store: "dict | None" = None) -> None:
         "// epoch     热词更新次数；淘汰时按 (last_seen, hits) 从小到大清理，",
         "//           所以「十次会议前加入但仍在天天用」的词优于「昨天的垃圾词」。",
     ))
-    HOTWORD_FILE.write_text(f"{header}\n{body}\n", encoding="utf-8")
+    # tmp + replace: the update can run on a background thread (see
+    # _auto_update_hotwords_async), so a quit mid-write must not truncate it.
+    tmp = HOTWORD_FILE.with_name(HOTWORD_FILE.name + ".tmp")
+    tmp.write_text(f"{header}\n{body}\n", encoding="utf-8")
+    os.replace(tmp, HOTWORD_FILE)
+
+
+# Caption MT engines that were removed (2026-12: Hy-MT3 beat both on real
+# meetings). A config still naming one gets hymt, the default, instead of
+# silently dropping to opus-mt.
+_RETIRED_MT_PROVIDERS = ("qwen", "nllb")
 
 
 def load_config() -> dict:
@@ -1849,6 +1907,10 @@ def load_config() -> dict:
                 disk_calendar["provider"]
     else:
         cfg = copy.deepcopy(DEFAULT_CONFIG)
+    _lc = cfg.get("live_captions")
+    if (isinstance(_lc, dict) and str(_lc.get("mt_provider") or "")
+            .strip().lower() in _RETIRED_MT_PROVIDERS):
+        _lc["mt_provider"] = "hymt"
     # hotword.jsonc wins when it has content; an inline config.jsonc value
     # still works so an existing setup keeps its list until the next
     # extraction migrates it out (see _persist_hotwords).
@@ -1859,7 +1921,7 @@ def load_config() -> dict:
     if _hw_store["phrases"]:
         # Kept separate from the flat string, which is space-separated and so
         # cannot hold a multi-word term. Only consumers that can use a phrase
-        # read this (qwen glossary, caption casing).
+        # read this (caption MT glossary, caption casing).
         cfg.setdefault("stt", {}).setdefault("funasr", {})[
             "hotword_phrases"] = list(_hw_store["phrases"])
     _apply_audio_overrides(cfg)
@@ -1948,11 +2010,17 @@ _SETTINGS_SPEC = (
         ("fallback", ("llm_fallback",), "fallback", ("",) + _LLM_FORM_PROVIDERS),
     )),
     ("stt", (
+        ("combo", ("transcribe_provider",), "engine",
+         ("auto", "sensevoice_mlx", "sensevoice", "funasr")),
         ("spk", ("stt", "funasr", "spk_model"), "spk", None),
     )),
     ("captions", (
-        ("combo", ("live_captions", "mt_provider"), "mt",
-         ("hymt", "qwen", "nllb", "marian")),
+        # Recognizer per meeting language: the choices are filled in by
+        # `_caption_settings_asr_rows` once the model tables exist (below).
+        ("combo", ("live_captions", "asr_models", "en"), "asr_en", ()),
+        ("combo", ("live_captions", "asr_models", "zh"), "asr_zh", ()),
+        ("combo", ("live_captions", "asr_models", "other"), "asr_other", ()),
+        ("combo", ("live_captions", "mt_provider"), "mt", ("hymt", "marian")),
         ("switch", ("live_captions", "refine"), "refine", None),
         ("switch", ("live_captions", "speaker_id", "enabled"), "speaker", None),
         ("switch", ("live_captions", "review", "enabled"), "review", None),
@@ -2050,6 +2118,9 @@ def _resolve_prompt(cfg: dict, key: str, mode: str | None = None) -> str:
     )
 
 
+_MISSING = object()   # "no default at this path" for _save_config_preserving_comments
+
+
 def _save_config_preserving_comments(cfg: dict) -> bool:
     """Patch `CONFIG_FILE` in place so that JSONC comments survive a
     ``config --set`` operation.
@@ -2083,10 +2154,24 @@ def _save_config_preserving_comments(cfg: dict) -> bool:
 
     diffs: list[tuple[tuple[str, ...], object]] = []
 
+    def _default_at(path):
+        d: object = DEFAULT_CONFIG
+        for k in path:
+            if not isinstance(d, dict) or k not in d:
+                return _MISSING
+            d = d[k]
+        return d
+
     def _collect(old, new, prefix):
         if isinstance(new, dict) and isinstance(old, dict):
             for k in new:
                 if k not in old:
+                    # A default the file simply lacks (a setting added after
+                    # the file was written): load_config merges it back in,
+                    # so there is nothing to persist — and inserting it would
+                    # force the comment-losing fallback.
+                    if new[k] == _default_at(prefix + (k,)):
+                        continue
                     diffs.append((prefix + (k,), new[k]))
                 else:
                     _collect(old[k], new[k], prefix + (k,))
@@ -3317,6 +3402,26 @@ def _transport_priority(name: str, transport: dict[str, str]) -> int:
     return 0  # USB / Bluetooth / HDMI / Thunderbolt / unknown-but-external
 
 
+# Video-capture devices (HDMI capture cards, camera/projector capture boxes) show
+# up as USB/HDMI *inputs*, so the external-first mic pick used to grab them — e.g.
+# a meeting-room "Capture Inactive" box that delivers pure digital silence. They
+# are never a microphone: excluded from the auto mic pick (an explicit
+# cfg device_mic still wins). Matched case-insensitively against the name.
+_CAPTURE_DEVICE_NAME_KEYWORDS = (
+    "capture", "cam link", "elgato", "avermedia", "hdmi", "inactive",
+)
+# Input transports that only carry a video source's embedded audio.
+_CAPTURE_TRANSPORTS = frozenset({"hdmi", "dprt"})
+
+
+def _is_capture_device(name: str, transport: dict[str, str]) -> bool:
+    """True for video-capture inputs that must never be auto-picked as the mic."""
+    if transport.get(name, "") in _CAPTURE_TRANSPORTS:
+        return True
+    lowered = name.lower()
+    return any(k in lowered for k in _CAPTURE_DEVICE_NAME_KEYWORDS)
+
+
 def _is_physical_output(name: str | None, transport: dict[str, str]) -> bool:
     if not name:
         return False
@@ -3357,7 +3462,8 @@ def resolve_audio_devices(query_fresh: bool = False) -> AudioPlan:
     """Single source of truth for audio device selection across the recording lifecycle.
 
     Picks the mic + system-audio capture source + restore target by transport
-    priority (external > built-in; aggregates/virtual rejected for raw picks).
+    priority (external > built-in; aggregates/virtual rejected for raw picks;
+    video-capture inputs such as HDMI capture cards never become the mic).
 
     Set query_fresh=True at lifecycle boundaries (start/stop) so PortAudio
     re-enumerates first. Do NOT pass True while any sounddevice stream is open —
@@ -3375,9 +3481,12 @@ def resolve_audio_devices(query_fresh: bool = False) -> AudioPlan:
 
     warnings: list[str] = []
 
-    # ── Microphone: external > built-in; aggregates/virtual rejected
+    # ── Microphone: external > built-in; aggregates/virtual and video-capture
+    # devices rejected
     mic_valid = sorted(
-        ((i, n) for (i, n) in inputs if _transport_priority(n, transport) < 9999),
+        ((i, n) for (i, n) in inputs
+         if _transport_priority(n, transport) < 9999
+         and not _is_capture_device(n, transport)),
         key=lambda x: (_transport_priority(x[1], transport), x[0]),
     )
     if mic_valid:
@@ -4789,6 +4898,12 @@ _CAPTION_SAMPLE_RATE = 16000       # every caption ASR backend consumes 16 kHz m
 _CAPTION_ROLE_RMS_FLOOR = 0.002
 _CAPTION_RING_SECONDS = 30.0       # per-source backlog cap while models are loading
 _CAPTION_PACER_INTERVAL = 0.25     # seconds between drain/mix/feed iterations
+# An ASR step (drain + decode + partial) slower than this is logged with what
+# else was busy: past the 250 ms pacer the in-flight line visibly stalls.
+_CAPTION_ASR_SLOW_STEP_SECS = 0.3
+# Most one caption source may run ahead of another before the lagging one is
+# treated as silent rather than waited for (see `_drain_mixed`).
+_CAPTION_MIX_MAX_SKEW = 0.5
 # Shutdown budgets. The ASR thread shares the cached streaming recognizer with
 # the next session, so it is worth waiting for; the others are abandoned after
 # a token wait because they can be deep inside an uninterruptible call and
@@ -4803,8 +4918,8 @@ def _hotword_term_list(hotword: str, phrases: "list[str] | None" = None) -> "lis
     Two stores because the flat `hotword` string uses space as its separator
     and so cannot hold a phrase. Keeping it that way means every existing
     consumer (FunASR's `generate(hotword=…)`, the config editor, hand edits)
-    is unaffected, and only the consumers that can USE a phrase — the qwen
-    glossary and caption case restoration — read both.
+    is unaffected, and only the consumers that can USE a phrase — the
+    caption MT glossary and caption case restoration — read both.
     """
     out, seen = [], set()
     for term in list((hotword or "").split()) + list(phrases or []):
@@ -4859,7 +4974,7 @@ _SHERPA_ZIPFORMER_URL = (
     _SHERPA_RELEASE_BASE
     + "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20.tar.bz2"
 )
-# Chinese captions (`language: "zh"`), picked by `live_captions.zh_model`.
+# Chinese captions (`language: "zh"`), picked by `live_captions.asr_models.zh`.
 # Measured 2026-10-30 on four real recordings from the built-in mic (45 s
 # test, 4-min meeting, 4-min book talk, 4-min zh/en code-switching), CER
 # against the offline paraformer-large transcript of the same audio, plus
@@ -4902,7 +5017,130 @@ _SHERPA_NEMOTRON_URLS = {
     + f"sherpa-onnx-nemotron-speech-streaming-en-0.6b-{ms}ms-int8-2026-04-25.tar.bz2"
     for ms in (80, 160, 560, 1120)
 }
-_CAPTION_LANGUAGES = ("en", "zh")
+# Nemotron 3.5 ASR Streaming 0.6B (Jun 2026): the multilingual successor
+# (39 locales in its tokens: ar bg cs da de el en es et fi fr he hi hr hu it
+# ja ko lt lv nb nl nn pl pt ro ru sk sl sv th tr uk vi zh). The language is
+# a per-stream option — short codes work ("fr" == "fr-FR"), "" / unknown =
+# auto — and needs sherpa-onnx >= 2.0. Measured on one 2.5-min English clip
+# through the full caption pipeline (sherpa 2.0.4, reference text): EN
+# 560 ms 1.4 % WER · 3.5 560 ms 2.6 % · 3.5 320 ms 2.3 % · 3.5 160 ms 2.8 %;
+# aligned per-word on-screen time within ±0.15 s of EN 560 ms for all three.
+# So English keeps the EN model; 3.5 covers the other languages.
+_SHERPA_NEMOTRON35_URLS = {
+    ms: _SHERPA_RELEASE_BASE
+    + f"sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-{ms}ms-int8-2026-06-11.tar.bz2"
+    for ms in (80, 160, 320, 560, 1120)
+}
+# Every streaming recognizer a caption language can be routed to, by the
+# name `live_captions.asr_models` uses.
+_CAPTION_ASR_MODELS = {
+    **_SHERPA_ZH_URLS,
+    **{f"nemotron-en-{ms}ms": url for ms, url in _SHERPA_NEMOTRON_URLS.items()},
+    **{f"nemotron-3.5-{ms}ms": url for ms, url in _SHERPA_NEMOTRON35_URLS.items()},
+}
+# Built-in routing; `asr_models` in config overrides any key and may add a
+# per-language one ("ja": "nemotron-3.5-560ms"). "other" = any language
+# without its own key.
+_CAPTION_ASR_MODEL_DEFAULTS = {
+    "en": "nemotron-en-560ms",
+    "zh": _CAPTION_ZH_MODEL_DEFAULT,
+    "other": "nemotron-3.5-320ms",
+}
+# What the settings form offers per slot. Nemotron 3.5 also recognizes
+# Chinese, so the zh slot lists it after the Chinese models.
+_NEMOTRON35_NAMES = tuple(f"nemotron-3.5-{ms}ms" for ms in _SHERPA_NEMOTRON35_URLS)
+_CAPTION_ASR_CHOICES = {
+    "en": tuple(f"nemotron-en-{ms}ms" for ms in _SHERPA_NEMOTRON_URLS) + _NEMOTRON35_NAMES,
+    "zh": tuple(_SHERPA_ZH_URLS) + _NEMOTRON35_NAMES,
+    "other": _NEMOTRON35_NAMES,
+}
+_CAPTION_ASR_LABELS = {
+    "paraformer": ("Paraformer 中英双语", "Paraformer zh+en"),
+    "zipformer-2025": ("Zipformer 2025 纯中文", "Zipformer 2025, Chinese only"),
+    "zipformer-2025-xlarge": ("Zipformer 2025 xlarge 纯中文",
+                              "Zipformer 2025 xlarge, Chinese only"),
+    "zipformer-2023": ("Zipformer 2023 旧双语", "Zipformer 2023, old zh+en"),
+}
+
+
+def _caption_settings_asr_rows(spec: tuple) -> tuple:
+    """`_SETTINGS_SPEC` with each asr_* row's choices from
+    `_CAPTION_ASR_CHOICES` (the spec is defined before the model tables)."""
+    return tuple(
+        (sec, tuple((k, p, lid, _CAPTION_ASR_CHOICES[lid.removeprefix("asr_")])
+                    if lid.startswith("asr_") else (k, p, lid, ch)
+                    for k, p, lid, ch in rows))
+        for sec, rows in spec)
+
+
+_SETTINGS_SPEC = _caption_settings_asr_rows(_SETTINGS_SPEC)
+
+
+def _caption_asr_option_label(name: str, slot: str, ui_lang: str = "zh") -> str:
+    """Dropdown text for a recognizer in the settings form; the built-in
+    default of `slot` gets a "（默认）" / " (default)" suffix."""
+    zh = ui_lang == "zh"
+    if name.startswith("nemotron-en-"):
+        text = f"Nemotron EN {name.removeprefix('nemotron-en-')}"
+    elif name.startswith("nemotron-3.5-"):
+        text = f"Nemotron 3.5 {name.removeprefix('nemotron-3.5-')}"
+    else:
+        text = _CAPTION_ASR_LABELS.get(name, (name, name))[0 if zh else 1]
+    if name == _CAPTION_ASR_MODEL_DEFAULTS.get(slot):
+        text += "（默认）" if zh else " (default)"
+    return text
+
+
+# Caption languages: code -> (Chinese, English, native name). en / zh have the
+# full pipeline (punctuation, refine, review); the rest are recognized by
+# Nemotron 3.5 and translated by HY-MT only.
+_CAPTION_LANGUAGE_NAMES = {
+    "en": ("英语", "English", "English"),
+    "zh": ("中文", "Chinese", "中文"),
+    "ja": ("日语", "Japanese", "日本語"),
+    "ko": ("韩语", "Korean", "한국어"),
+    "fr": ("法语", "French", "Français"),
+    "de": ("德语", "German", "Deutsch"),
+    "es": ("西班牙语", "Spanish", "Español"),
+    "pt": ("葡萄牙语", "Portuguese", "Português"),
+    "it": ("意大利语", "Italian", "Italiano"),
+    "ru": ("俄语", "Russian", "Русский"),
+    "ar": ("阿拉伯语", "Arabic", "العربية"),
+    "hi": ("印地语", "Hindi", "हिन्दी"),
+    "th": ("泰语", "Thai", "ไทย"),
+    "vi": ("越南语", "Vietnamese", "Tiếng Việt"),
+    "nl": ("荷兰语", "Dutch", "Nederlands"),
+    "pl": ("波兰语", "Polish", "Polski"),
+    "tr": ("土耳其语", "Turkish", "Türkçe"),
+    "uk": ("乌克兰语", "Ukrainian", "Українська"),
+    "sv": ("瑞典语", "Swedish", "Svenska"),
+    "da": ("丹麦语", "Danish", "Dansk"),
+    "nb": ("挪威语", "Norwegian", "Norsk"),
+    "fi": ("芬兰语", "Finnish", "Suomi"),
+    "cs": ("捷克语", "Czech", "Čeština"),
+    "el": ("希腊语", "Greek", "Ελληνικά"),
+    "he": ("希伯来语", "Hebrew", "עברית"),
+    "hu": ("匈牙利语", "Hungarian", "Magyar"),
+    "ro": ("罗马尼亚语", "Romanian", "Română"),
+    "bg": ("保加利亚语", "Bulgarian", "Български"),
+    "hr": ("克罗地亚语", "Croatian", "Hrvatski"),
+    "sk": ("斯洛伐克语", "Slovak", "Slovenčina"),
+    "sl": ("斯洛文尼亚语", "Slovenian", "Slovenščina"),
+    "et": ("爱沙尼亚语", "Estonian", "Eesti"),
+    "lv": ("拉脱维亚语", "Latvian", "Latviešu"),
+    "lt": ("立陶宛语", "Lithuanian", "Lietuvių"),
+}
+_CAPTION_LANGUAGES = tuple(_CAPTION_LANGUAGE_NAMES)
+# Languages with the full English / Chinese pipeline (punctuation model,
+# refine, review pass, every MT backend).
+_CAPTION_CORE_LANGUAGES = ("en", "zh")
+
+
+def _caption_language_label(code: str, ui_lang: str = "zh") -> str:
+    """Name of a caption language: in the UI language, or ui_lang="native"
+    for its own name (the panel dropdown, which never relabels)."""
+    zh, en, own = _CAPTION_LANGUAGE_NAMES.get(code, (code, code, code))
+    return {"zh": zh, "native": own}.get(ui_lang, en)
 
 
 def _caption_language(lc_cfg: dict) -> str:
@@ -4932,11 +5170,25 @@ def _caption_translate_to(lc_cfg: dict) -> str:
     return "en" if _caption_language(lc_cfg) == "zh" else "zh"
 
 
+# MT backends that can translate FROM a language other than en / zh. HY-MT
+# is Tencent's ZH<=>XX model (33 languages) and takes only a target in its
+# prompt; opus-mt is wired for zh<->en only.
+_CAPTION_MT_MULTILINGUAL = ("hymt",)
+
+
 def _caption_mt_active(lc_cfg: dict) -> bool:
-    """Whether this session translates at all: not "off", and not into the
-    language being recognized (an English meeting with English captions)."""
+    """Whether this session translates at all: not "off", not into the
+    language being recognized (an English meeting with English captions),
+    and — for a language beyond en / zh — only with a backend that can
+    translate from it (`_CAPTION_MT_MULTILINGUAL`)."""
     target = _caption_translate_to(lc_cfg)
-    return target != "off" and target != _caption_language(lc_cfg)
+    lang = _caption_language(lc_cfg)
+    if target == "off" or target == lang:
+        return False
+    if lang not in _CAPTION_CORE_LANGUAGES:
+        provider = (lc_cfg.get("mt_provider") or "default").strip().lower()
+        return provider in _CAPTION_MT_MULTILINGUAL
+    return True
 
 
 def _caption_mt_wanted(text: str, lc_cfg: dict) -> bool:
@@ -4947,31 +5199,33 @@ def _caption_mt_wanted(text: str, lc_cfg: dict) -> bool:
     just send them to Chinese."""
     if not _caption_mt_active(lc_cfg):
         return False
+    if _caption_language(lc_cfg) not in _CAPTION_CORE_LANGUAGES:
+        return True     # a Japanese / French … line: the sniff is zh-vs-en only
     return _caption_is_english(text) != (_caption_translate_to(lc_cfg) == "en")
 
 
-def _caption_asr_model_url(lc_cfg: dict) -> str:
-    """Release archive for the configured caption language.
+def _caption_asr_model_name(lc_cfg: dict) -> str:
+    """Name in `_CAPTION_ASR_MODELS` of the recognizer for the configured
+    language: `asr_models[<language>]`, else `asr_models["other"]` for a
+    language without full support, else the built-in default. An unknown
+    name falls back to the built-in default (logged)."""
+    lang = _caption_language(lc_cfg)
+    slot = lang if lang in _CAPTION_CORE_LANGUAGES else "other"
+    table = lc_cfg.get("asr_models")
+    table = table if isinstance(table, dict) else {}
+    want = table.get(lang) or table.get(slot) or _CAPTION_ASR_MODEL_DEFAULTS[slot]
+    want = str(want).strip().lower()
+    if want in _CAPTION_ASR_MODELS:
+        return want
+    fallback = _CAPTION_ASR_MODEL_DEFAULTS[slot]
+    _log("CAPTION", f"asr_models[{lang!r}]={want!r} not one of "
+                    f"{sorted(_CAPTION_ASR_MODELS)}, using {fallback!r}")
+    return fallback
 
-    "zh" picks `zh_model` from `_SHERPA_ZH_URLS` (paraformer by default; junk
-    falls back to it, logged). "en" picks the Nemotron export whose chunk
-    size is closest to `en_chunk_ms`.
-    """
-    if _caption_language(lc_cfg) == "zh":
-        want = str(lc_cfg.get("zh_model") or _CAPTION_ZH_MODEL_DEFAULT).strip().lower()
-        if want not in _SHERPA_ZH_URLS:
-            _log("CAPTION", f"zh_model={want!r} not one of {list(_SHERPA_ZH_URLS)}, "
-                            f"using {_CAPTION_ZH_MODEL_DEFAULT!r}")
-            want = _CAPTION_ZH_MODEL_DEFAULT
-        return _SHERPA_ZH_URLS[want]
-    try:
-        want = float(lc_cfg.get("en_chunk_ms") or 560)
-    except (TypeError, ValueError):
-        want = 560.0
-    chunk = min(_SHERPA_NEMOTRON_URLS, key=lambda ms: abs(ms - want))
-    if chunk != want:
-        _log("CAPTION", f"en_chunk_ms={want:g} not an exported size, using {chunk}")
-    return _SHERPA_NEMOTRON_URLS[chunk]
+
+def _caption_asr_model_url(lc_cfg: dict) -> str:
+    """Release archive of `_caption_asr_model_name`."""
+    return _CAPTION_ASR_MODELS[_caption_asr_model_name(lc_cfg)]
 
 
 def _caption_asr_model_dir(lc_cfg: dict) -> Path:
@@ -4989,16 +5243,36 @@ _caption_backend_cache: dict = {}
 
 
 def _close_caption_llm_backends() -> None:
-    """atexit: release cached llama.cpp models (qwen / hymt) explicitly.
+    """atexit: release the cached llama.cpp model (hymt) explicitly.
 
     Left to process teardown, ggml's Metal device is freed by a C++ static
     destructor while the model still holds its GPU residency set, which
     aborts (`GGML_ASSERT([rsets->data count] == 0)`, exit 134) — measured at
     the end of a `captions --mt hymt` replay whose report had already
     printed. Python's atexit runs before those destructors.
+
+    The GUI must ALSO call this itself before quitting: on macOS
+    `QApplication.quit()` goes through `-[NSApplication terminate:]`, which
+    calls C `exit()` directly — Python never finalizes, atexit never runs,
+    and every quit after captions used HY-MT ended in that abort ("MeetingScribe
+    quit unexpectedly", 5 crash reports 2026-12-12/13, all
+    ggml_metal_rsets_free). Idempotent: a closed backend leaves the cache,
+    so the atexit pass that follows a GUI-side close does not wait on its
+    (deliberately never released) lock again.
     """
-    for backend in list(_caption_backend_cache.values()):
-        _close_llm_backend(backend, timeout=10)
+    closed = 0
+    for key, backend in list(_caption_backend_cache.items()):
+        if getattr(getattr(backend, "_llm", None), "close", None) is None:
+            continue
+        if _close_llm_backend(backend, timeout=10):
+            _caption_backend_cache.pop(key, None)
+            closed += 1
+        else:
+            _log("CAPTION", f"llm close skipped: {key} still busy")
+    if closed:
+        import gc
+        gc.collect()
+    return closed
 
 
 def _close_llm_backend(backend, timeout: float) -> bool:
@@ -5032,8 +5306,7 @@ def _close_llm_backend(backend, timeout: float) -> bool:
 atexit.register(_close_caption_llm_backends)
 
 # GUI exit budget after the window closes (see the end of `_cmd_ui_body`):
-# above the atexit LLM close's 10 s per busy backend (qwen + hymt can both be
-# cached), below "the user notices a ghost app in the Dock".
+# above the atexit LLM close's 10 s per busy backend, below "the user notices a ghost app in the Dock".
 _UI_EXIT_WATCHDOG_SEC = 30
 
 
@@ -5043,7 +5316,7 @@ def _release_caption_models() -> "list[str]":
 
     Models are cached across recordings so the next one starts instantly, but
     nothing ever let go of them: measured, the GUI sat at 1.27 GB idle after
-    one English session. Only the llama.cpp backends (HY-MT / Qwen) go,
+    one English session. Only the llama.cpp backend (HY-MT) goes,
     because they are the only ones where releasing pays — measured over four
     load/release cycles:
       - HY-MT: ~1.2 GB returned each time, reload 0.2-0.9 s;
@@ -5137,7 +5410,7 @@ def _caption_tidy_zh(text: str) -> str:
     return text
 
 
-# Decoding guards shared by the Marian / NLLB caption backends. Greedy
+# Decoding guards for the Marian caption backend. Greedy
 # decoding (num_beams=1, chosen for latency) degenerates into loops when the
 # ASR hands it noise; forbidding any repeated 6-token n-gram plus a mild
 # penalty stops it at the source, before the display-layer collapse.
@@ -5254,6 +5527,12 @@ def _dedup_caption_boundary(prev: str, curr: str, max_overlap: int = 12) -> str:
     limit = min(max_overlap, len(prev_norm), len(curr))
     for n in range(limit, 1, -1):
         if prev_norm.endswith(curr[:n]):
+            if re.search(r"[A-Za-z0-9]", curr[:n]) and not (
+                    (n == len(curr) or not curr[n].isalnum())
+                    and (n == len(prev_norm) or not prev_norm[-n - 1].isalnum())):
+                # Latin text matches whole words only: char-level matching
+                # ate "is" after "…this" and "to" after "…plan to".
+                continue
             return curr[n:]
     return curr
 
@@ -5330,8 +5609,21 @@ def _prune_caption_rows(rows: "list[dict]", now: float,
     return before - len(rows)
 
 
+# A sentence end inside caption text; "44.5" is not one.
+_CAPTION_SENT_END = re.compile(r"(?<!\d)[.?!。？！]+(?!\d)")
+
+
+def _caption_sentence_count(text: str) -> int:
+    return len(_CAPTION_SENT_END.findall(text or ""))
+
+
+def _caption_ends_sentence(text: str) -> bool:
+    return bool(re.search(r"[.?!。？！…][\"'”’」』)）]*\s*$", text or ""))
+
+
 def _group_caption_rows(rows: "list[dict]", gap_secs: float = 30.0,
-                        max_chars: int = 800) -> "list[list[dict]]":
+                        max_chars: int = 1600,
+                        max_sentences: int = 8) -> "list[list[dict]]":
     """Display-layer paragraph merging (data layer untouched).
 
     **A speaker change is the primary paragraph break** — the same shape as
@@ -5353,22 +5645,127 @@ def _group_caption_rows(rows: "list[dict]", gap_secs: float = 30.0,
     case — a 20-minute monologue would otherwise become one unbounded
     paragraph, which both hurts readability and makes every append re-render an
     ever-growing block (the renderer patches per group).
+
+    A long monologue is split by SENTENCES, inside lines if need be — that
+    is `_caption_paragraphs`, on top of these groups. Here only text without
+    any sentence end (punctuation off) closes a group, at 2 x `max_chars`.
     gap_secs <= 0 disables merging (one row per group)."""
     groups: "list[list[dict]]" = []
     for row in rows:
-        if groups and gap_secs > 0:
-            last = groups[-1]
-            close = (row.get("t", 0.0) - last[-1].get("t", 0.0)) <= gap_secs
-            small = sum(len(r.get("src", "")) for r in last) < max_chars
-            same_speaker = (
-                (row.get("speaker"), row.get("side"), row.get("role"))
-                == (last[-1].get("speaker"), last[-1].get("side"),
-                    last[-1].get("role")))
-            if close and small and same_speaker:
-                last.append(row)
-                continue
+        if groups and _caption_break_reason(
+                groups[-1], row, gap_secs, max_chars, max_sentences) is None:
+            groups[-1].append(row)
+            continue
         groups.append([row])
     return groups
+
+
+def _caption_break_reason(last: "list[dict]", row: dict, gap_secs: float,
+                          max_chars: int, max_sentences: int) -> "str | None":
+    """Why `row` opens a new paragraph after the group `last` — or None when
+    it joins it. The single source of the grouping rule, so the pane's log
+    can say WHY a paragraph opened (see `_group_caption_rows`)."""
+    if gap_secs <= 0:
+        return "merge-off"
+    dt = row.get("t", 0.0) - last[-1].get("t", 0.0)
+    if dt > gap_secs:
+        return f"gap={dt:.1f}s"
+    # Safety valve for text without sentence marks (punctuation off): the
+    # sentence rule (`_caption_paragraphs`) can never fire on it, so count
+    # only what follows the last sentence end.
+    text = _join_caption_texts([r.get("src", "") for r in last])
+    ends = list(_CAPTION_SENT_END.finditer(text))
+    chars = len(text) - (ends[-1].end() if ends else 0)
+    if chars >= 2 * max_chars:
+        return f"chars={chars}>=2x{max_chars}"
+    # Voice print still on its way (~0.3-0.5 s): stay in the current
+    # paragraph. Breaking on "unknown" opened a new paragraph on every line
+    # of a monologue and merged it back a moment later. A genuine speaker
+    # change splits when the voice print lands.
+    if row.get("speaker_pending") and row.get("speaker") is None:
+        return None
+    # The channel (role) is always known, so it always counts.
+    if row.get("role") != last[-1].get("role"):
+        return f"role {last[-1].get('role')}->{row.get('role')}"
+    # A voice print only counts against another voice print. "No voice
+    # print" (a line under `speaker_id.min_secs`, a held or failed embedding)
+    # is absence of evidence, not a different person: live, a 0.2 s
+    # "winter." after a 20 s cap cut became its own paragraph AND split the
+    # next line off again (spk 1 -> None -> 1). Compare against the last
+    # line of the paragraph that HAS one.
+    cur = row.get("speaker")
+    if cur is None:
+        return None
+    known = next((r for r in reversed(last) if r.get("speaker") is not None),
+                 None)
+    if known is None:
+        return None
+    if (cur, row.get("side")) != (known.get("speaker"), known.get("side")):
+        return (f"speaker {(known.get('speaker'), known.get('side'))}->"
+                f"{(cur, row.get('side'))}")
+    return None
+
+
+def _caption_row_pieces(row: dict) -> "list[dict]":
+    """A caption line as sentence pieces, each with its own translation
+    when the MT worker reported one per sentence (`units` on the translation
+    event); otherwise the whole translation rides on the first piece.
+
+    Piece: {"row", "k" (index in the line), "src", "dst", "prov"} — `dst`
+    "" = still translating (show `prov`), None = nothing to show."""
+    src = row.get("src", "")
+    pairs = row.get("dst_units")
+    dst = row.get("dst")
+    if pairs and dst and _join_caption_texts([p[0] for p in pairs]) == src:
+        units = [p[0] for p in pairs]
+        dsts = [p[1] for p in pairs]
+        provs = [""] * len(units)
+    else:
+        units = _split_caption_sentences(src) or [src]
+        dsts = [dst] + [None] * (len(units) - 1)
+        provs = [row.get("dst_prov") or ""] + [""] * (len(units) - 1)
+    return [{"row": row, "k": k, "src": u, "dst": d, "prov": pv}
+            for k, (u, d, pv) in enumerate(zip(units, dsts, provs))]
+
+
+def _caption_paragraphs(rows: "list[dict]", gap_secs: float = 30.0,
+                        max_chars: int = 1600, max_sentences: int = 8
+                        ) -> "list[tuple[str | None, list[dict]]]":
+    """The pane's paragraphs: (why it opened, pieces).
+
+    Lines are grouped as before (`_group_caption_rows`: speaker, channel,
+    long pause). Inside a group a paragraph closes once it holds
+    `max_sentences` sentences as counted on screen — right after the piece
+    that completes them, even mid-line: the rest of that line and what
+    follows open the next paragraph. A line cut mid-sentence (20 s cap) no
+    longer blocks the break; live 2026-12-13 11:10 / 11:19 every line was
+    such a cut and one paragraph grew past 2000 characters. Sentences still
+    being spoken are not on screen yet, so they never count; once they are
+    final they land after the break. `max_chars` closes a paragraph at a
+    sentence end too."""
+    out: "list[tuple[str | None, list[dict]]]" = []
+    prev_group = None
+    for group in _group_caption_rows(rows, gap_secs, max_chars, max_sentences):
+        why = (None if prev_group is None else
+               _caption_break_reason(prev_group, group[0], gap_secs,
+                                     max_chars, max_sentences))
+        prev_group = group
+        para: "list[dict]" = []
+        sents = chars = 0
+        for row in group:
+            for piece in _caption_row_pieces(row):
+                para.append(piece)
+                sents += _caption_sentence_count(piece["src"])
+                chars += len(piece["src"])
+                full = ((max_sentences > 0 and sents >= max_sentences)
+                        or chars >= max_chars)
+                if full and _caption_ends_sentence(piece["src"]):
+                    out.append((why, para))
+                    why = f"full(sent={sents},chars={chars})"
+                    para, sents, chars = [], 0, 0
+        if para:
+            out.append((why, para))
+    return out
 
 
 _REVIEW_SEP = "|||"
@@ -5402,6 +5799,13 @@ def _format_caption_review_context(rows: "list[dict]", limit: int) -> str:
             continue
         out.append(f"- {src}" + (f"（{dst}）" if dst else ""))
     return "\n".join(out) or "（无，本批是本场第一批）"
+
+
+def _caption_ms() -> str:
+    """`@08:45:31.204` — the log line's own stamp is whole seconds, too coarse
+    to order a final, its refine and the paint that followed."""
+    now = datetime.now()
+    return f"@{now:%H:%M:%S}.{now.microsecond // 1000:03d}"
 
 
 def _review_log_text(s: str, limit: int = 500) -> str:
@@ -5501,6 +5905,9 @@ class _SpeakerClusterer:
         # because cluster 1 never earned a number) which reads as a bug.
         self._numbers: "dict[int, int]" = {}
         self._next_number = 1
+        # Every print seen, for `recluster`: (segment id, unit vector, role).
+        self._history: "list[tuple[object, np.ndarray, str | None]]" = []
+        self._cluster_of: "dict[object, int]" = {}
 
     @staticmethod
     def _unit(vec: "np.ndarray") -> "np.ndarray":
@@ -5508,7 +5915,8 @@ class _SpeakerClusterer:
         n = float(np.linalg.norm(v))
         return v / n if n > 0 else v
 
-    def assign(self, embedding: "np.ndarray", role: "str | None" = None) -> int:
+    def assign(self, embedding: "np.ndarray", role: "str | None" = None,
+               sid: object = None) -> int:
         """Cluster index for this embedding, creating a speaker if needed."""
         emb = self._unit(embedding)
         if emb.size == 0:
@@ -5536,7 +5944,83 @@ class _SpeakerClusterer:
         if role:
             votes = self.role_votes[idx]
             votes[role] = votes.get(role, 0) + 1
+        if sid is not None:
+            self._history.append((sid, emb, role))
+            self._cluster_of[sid] = idx
         return idx
+
+    def recluster(self, distance: float = 0.3) -> "tuple[dict, dict]":
+        """Re-cluster every print seen so far, globally.
+
+        The online pass decides each line once, from the speakers known at
+        that moment, so an early mistake (two people merged before either
+        said much) sticks for the whole meeting. This redoes the partition
+        with average linkage over the full history (cosine distance cut, the
+        same rule as the offline `_diarize_lines`), folds clusters smaller
+        than `min_segments` into the nearest real one, then keeps numbers
+        stable: each cluster takes the number most of its lines already
+        showed. Returns {sid: (number, side)} for lines whose number changed,
+        and {cluster index: [sids]} still waiting for a number (empty here:
+        every line lands in a numbered cluster)."""
+        if len(self._history) < max(4, self.min_segments * 2):
+            return {}, {}
+        old_num = {sid: self._numbers.get(self._cluster_of.get(sid))
+                   for sid, _, _ in self._history}
+        emb = np.stack([e for _, e, _ in self._history])
+        from scipy.cluster.hierarchy import fcluster, linkage
+        z = linkage(emb, method="average", metric="cosine")
+        cut = float(distance)
+        while True:
+            lab = fcluster(z, t=cut, criterion="distance")
+            ids, counts = np.unique(lab, return_counts=True)
+            big = [int(l) for l, c in zip(ids, counts) if c >= self.min_segments]
+            if len(big) <= self.max_speakers or cut >= 2.0:
+                break
+            cut += 0.02
+        if not big:
+            big = [int(ids[int(np.argmax(counts))])]
+        cents = np.stack([self._unit(emb[lab == l].mean(axis=0)) for l in big])
+        members_of: "dict[int, list[int]]" = {l: [] for l in big}
+        for i, l in enumerate(lab):
+            l = int(l)
+            members_of[l if l in members_of else big[int(np.argmax(cents @ emb[i]))]].append(i)
+        ordered = sorted(members_of.values(), key=len, reverse=True)
+        new_numbers: "dict[int, int]" = {}
+        used: set = set()
+        for ci, members in enumerate(ordered):
+            votes: dict = {}
+            for i in members:
+                n = old_num[self._history[i][0]]
+                if n is not None and n not in used:
+                    votes[n] = votes.get(n, 0) + 1
+            if votes:
+                n = max(votes.items(), key=lambda kv: (kv[1], -kv[0]))[0]
+            else:
+                n = self._next_number
+                self._next_number += 1
+            new_numbers[ci] = n
+            used.add(n)
+        self._centroids, self._counts, self.role_votes = [], [], []
+        self._cluster_of = {}
+        for ci, members in enumerate(ordered):
+            self._centroids.append(self._unit(emb[members].mean(axis=0)))
+            self._counts.append(len(members))
+            votes = {}
+            for i in members:
+                sid, _, role = self._history[i]
+                self._cluster_of[sid] = ci
+                if role:
+                    votes[role] = votes.get(role, 0) + 1
+            self.role_votes.append(votes)
+        self._numbers = new_numbers
+        changed = {}
+        for ci, members in enumerate(ordered):
+            n, side = new_numbers[ci], self.majority_side(ci)
+            for i in members:
+                sid = self._history[i][0]
+                if old_num[sid] != n:
+                    changed[sid] = (n, side)
+        return changed, {}
 
     def majority_side(self, idx: int) -> "str | None":
         """Which channel this speaker mostly arrives on ("mic" / "system").
@@ -5585,36 +6069,24 @@ class _SpeakerClusterer:
 
 
 class _CaptionSpeakerId:
-    """cam++ voice-print embeddings for live-caption speaker identification.
+    """cam++ voice prints for live-caption speaker identification.
 
-    `iic/speech_campplus_sv_zh-cn_16k-common` (~27 MB, auto-downloaded by
-    modelscope on first use) returns a 192-dim embedding in ~60 ms per
-    segment on M2 — cheap enough to run on every finalized line. It is a
-    zh-CN trained model, but a voice print captures timbre rather than
-    language, so it still separates speakers in English meetings.
+    The sherpa-onnx export of the same 3D-Speaker cam++ model FunASR loaded
+    (see `_VoicePrint`): no torch, and the embeddings match closely enough
+    that `speaker_id.threshold` keeps its meaning. A zh-CN trained model, but
+    a voice print captures timbre rather than language, so it separates
+    speakers in English meetings too.
     """
 
     def __init__(self, model_id: str = "cam++"):
-        try:
-            from funasr import AutoModel
-        except ImportError as e:
-            raise RuntimeError(
-                "说话人识别需要 funasr：python3 -m pip install funasr modelscope torch"
-            ) from e
-        with _QuietCapture("CAPTION"):
-            self._model = AutoModel(model=model_id, disable_update=True)
-        _log("CAPTION", f"speaker id ready: {model_id}")
+        if (model_id or "cam++").strip().lower() not in ("cam++", "campplus"):
+            _log("WARN", f"speaker_id.model={model_id!r} is not supported any "
+                         f"more; using cam++ (sherpa-onnx)")
+        self._vp = _VoicePrint(threads=1)
+        _log("CAPTION", "speaker id ready: cam++ (sherpa-onnx)")
 
     def embed(self, audio: "np.ndarray") -> "np.ndarray | None":
-        with _QuietCapture("CAPTION"):
-            res = self._model.generate(input=audio)
-        if not res:
-            return None
-        emb = res[0].get("spk_embedding") if isinstance(res[0], dict) else None
-        if emb is None:
-            return None
-        arr = emb.detach().cpu().numpy() if hasattr(emb, "detach") else np.asarray(emb)
-        return np.asarray(arr, dtype=np.float32).reshape(-1)
+        return self._vp.embed(audio)
 
 
 def _caption_groups_html(groups: "list[tuple[str, str, str | None]]",
@@ -5690,14 +6162,83 @@ class _CaptionDocRenderer:
     """
 
     _BLOCKS_PER_GROUP = 2   # source paragraph + translation paragraph
+    # Smooth follow: a tail that grew by at most this many pixels (a wrapped
+    # line or a new short paragraph) scrolls there over `_SMOOTH_MS` instead
+    # of stepping, the way Meet's captions roll up. Bigger jumps stay instant
+    # so a burst of lines never leaves the pane animating behind the text.
+    _SMOOTH_MAX_PX = 90
+    _SMOOTH_MS = 160
 
-    def __init__(self, view):
+    def __init__(self, view, follow_ui: bool = False):
+        """`follow_ui` turns on the live-pane behaviour: smooth roll-up, and
+        no scrollbar while the pane is following the newest line.
+
+        macOS draws overlay scrollbars that flash on EVERY scroll, including
+        the programmatic scroll-to-bottom after each caption update, so a
+        live pane blinked its scrollbar about twice a second. While pinned to
+        the bottom it is hidden; scrolling back up (wheel / trackpad still
+        work without it) brings it back for orientation.
+        """
         self._view = view
         self._committed: "list[str]" = []
+        self._follow_ui = follow_ui
+        self._anim = None
+        # Bottom padding that keeps the text from dropping while following:
+        # the line in progress is rewritten several times a second, and each
+        # time its source or translation comes back SHORTER the document
+        # shrinks and — pinned to the bottom — every line above slid down.
+        # Measured on a real replay: 5.2 such drops/min with the faster
+        # partial settings. The shortfall becomes blank space under the text
+        # instead, and is used up again as new text arrives.
+        self._pad = 0
+        self._last_max = 0
+        self._busy = False      # inside render(): ignore our own scroll moves
+        if follow_ui:
+            from PyQt6.QtCore import Qt
+            view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            view.verticalScrollBar().valueChanged.connect(self._on_user_scroll)
+
+    def _pinned(self) -> bool:
+        sb = self._view.verticalScrollBar()
+        animating = self._anim is not None and self._anim.state() == self._anim.State.Running
+        return animating or sb.value() >= sb.maximum() - 8
+
+    def _on_user_scroll(self, _value: int) -> None:
+        if self._busy or (self._anim is not None
+                          and self._anim.state() == self._anim.State.Running):
+            return
+        from PyQt6.QtCore import Qt
+        want = (Qt.ScrollBarPolicy.ScrollBarAlwaysOff if self._pinned()
+                else Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        if self._view.verticalScrollBarPolicy() != want:
+            self._view.setVerticalScrollBarPolicy(want)
 
     def reset(self) -> None:
         """Forget the document (call when the pane is cleared)."""
         self._committed = []
+        self._pad = 0
+        self._last_max = 0
+
+    def _apply_pad(self) -> None:
+        doc = self._view.document()
+        root = doc.rootFrame()
+        fmt = root.frameFormat()
+        if fmt.bottomMargin() != self._pad:
+            fmt.setBottomMargin(self._pad)
+            root.setFrameFormat(fmt)
+
+    def _hold_floor(self) -> None:
+        """While following: never let the scroll range shrink below the last
+        one, so on-screen text only ever moves up."""
+        sb = self._view.verticalScrollBar()
+        self._apply_pad()          # setHtml resets the root frame format
+        raw = sb.maximum()
+        if raw < self._last_max:
+            self._pad += self._last_max - raw
+        elif raw > self._last_max and self._pad:
+            self._pad -= min(self._pad, raw - self._last_max)
+        self._apply_pad()
+        self._last_max = sb.maximum()
 
     @staticmethod
     def _first_divergence(old: "list[str]", new: "list[str]") -> int:
@@ -5709,12 +6250,21 @@ class _CaptionDocRenderer:
     def render(self, groups_html: "list[str]", placeholder_html: str = "") -> str:
         """Sync the view to `groups_html`. Returns the path taken, for tests
         and logging: "unchanged" / "tail" / "full"."""
+        self._busy = True
+        try:
+            return self._render(groups_html, placeholder_html)
+        finally:
+            self._busy = False
+
+    def _render(self, groups_html: "list[str]", placeholder_html: str) -> str:
         from PyQt6.QtGui import QTextCursor
 
         view = self._view
         doc = view.document()
         sb = view.verticalScrollBar()
-        at_bottom = sb.value() >= sb.maximum() - 8
+        # A roll-up still in flight counts as pinned, and `prev` is where it
+        # has got to — the next roll-up continues from there.
+        at_bottom = self._pinned()
         prev = sb.value()
 
         if not groups_html:
@@ -5781,7 +6331,29 @@ class _CaptionDocRenderer:
         # bottom; otherwise keep their place so scrolling back through a
         # 3-hour session isn't yanked away on every new line.
         sb = self._view.verticalScrollBar()
-        sb.setValue(sb.maximum() if at_bottom else min(prev, sb.maximum()))
+        if self._anim is not None:
+            self._anim.stop()
+        if not at_bottom:
+            if self._follow_ui:
+                self._apply_pad()
+                self._last_max = sb.maximum()
+            sb.setValue(min(prev, sb.maximum()))
+            return
+        if self._follow_ui:
+            self._hold_floor()
+        target = sb.maximum()
+        if not self._follow_ui or not 0 < target - prev <= self._SMOOTH_MAX_PX:
+            sb.setValue(target)
+            return
+        from PyQt6.QtCore import QPropertyAnimation, QEasingCurve
+        sb.setValue(prev)   # the patch may have clamped it; start from where the eye was
+        if self._anim is None:
+            self._anim = QPropertyAnimation(sb, b"value")
+            self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.setDuration(self._SMOOTH_MS)
+        self._anim.setStartValue(prev)
+        self._anim.setEndValue(target)
+        self._anim.start()
 
 
 # Set by a running LiveCaptionEngine so a multi-hundred-MB first-use download
@@ -5831,13 +6403,15 @@ def _caption_download(url: str, dest: Path) -> None:
                         _log("CAPTION", f"download hook: {type(e).__name__}: {e}")
 
 
-def _ensure_sherpa_model(url: str = _SHERPA_ZIPFORMER_URL) -> Path:
-    """Download + extract a sherpa streaming model once; returns model dir."""
+def _ensure_sherpa_model(url: str = _SHERPA_ZIPFORMER_URL,
+                         marker: str = "tokens.txt") -> Path:
+    """Download + extract a sherpa model once; returns model dir. `marker` is
+    the file whose presence means the extraction is complete."""
     models_dir = CONFIG_DIR / "models"
     models_dir.mkdir(parents=True, exist_ok=True)
     name = url.rsplit("/", 1)[-1]
     target = models_dir / name.replace(".tar.bz2", "")
-    if (target / "tokens.txt").exists():
+    if (target / marker).exists():
         return target
     import tarfile
     tmp = models_dir / (name + ".part")
@@ -5856,14 +6430,14 @@ def _ensure_sherpa_model(url: str = _SHERPA_ZIPFORMER_URL) -> Path:
                 tf.extractall(models_dir)
     finally:
         tmp.unlink(missing_ok=True)
-    if not (target / "tokens.txt").exists():
+    if not (target / marker).exists():
         raise RuntimeError(f"model archive extracted but {target} is incomplete")
     _log("CAPTION", f"fast-mode ASR model ready at {target}")
     return target
 
 
-def _ensure_qwen_gguf(repo: str, filename: str, label: str = "qwen") -> Path:
-    """Download the caption-MT Qwen GGUF once into CONFIG_DIR/models.
+def _ensure_mt_gguf(repo: str, filename: str, label: str = "hymt") -> Path:
+    """Download the caption-MT GGUF once into CONFIG_DIR/models.
 
     Uses the HF `resolve` URL through `_caption_download` (certifi CA
     bundle, progress logging) instead of huggingface_hub so the download
@@ -5897,6 +6471,281 @@ def _ensure_qwen_gguf(repo: str, filename: str, label: str = "qwen") -> Path:
 # roughly HOW BIG, from a cheap on-disk check; they never download anything.
 # Sizes are the measured on-disk footprint, rounded.
 
+# SenseVoice-Small (sherpa-onnx int8) for the Chinese caption refine pass.
+# Fetched file by file from Hugging Face: the GitHub release tarball also
+# carries the fp32 model (~900 MB) this never loads.
+_SENSEVOICE_REPO = "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+_SENSEVOICE_STEM = _SENSEVOICE_REPO.split("/", 1)[1]
+_SENSEVOICE_FILES = ("tokens.txt", "model.int8.onnx")
+
+
+def _sensevoice_dir() -> Path:
+    return CONFIG_DIR / "models" / _SENSEVOICE_STEM
+
+
+def _sensevoice_ready() -> bool:
+    d = _sensevoice_dir()
+    return all((d / f).exists() for f in _SENSEVOICE_FILES)
+
+
+def _ensure_sensevoice() -> Path:
+    d = _sensevoice_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    endpoint = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
+    for name in _SENSEVOICE_FILES:
+        target = d / name
+        if target.exists():
+            continue
+        tmp = d / (name + ".part")
+        _log("CAPTION", f"downloading SenseVoice {name}")
+        try:
+            _caption_download(
+                f"{endpoint}/{_SENSEVOICE_REPO}/resolve/main/{name}", tmp)
+            os.replace(tmp, target)
+        finally:
+            tmp.unlink(missing_ok=True)
+    return d
+
+
+# Script a Chinese refine must never return: on a filler or noise segment
+# SenseVoice's language auto-detect answered 「あああ」.
+_REFINE_FOREIGN_SCRIPT = re.compile(r"[\u3040-\u30ff\uac00-\ud7af]")
+
+
+class _SenseVoiceRefine:
+    """Whole-segment re-decode with SenseVoice-Small (punctuation included).
+    Exposes the one call the refine worker makes, `transcribe(audio)`."""
+
+    def __init__(self, threads: int = 2, language: str = "auto"):
+        import sherpa_onnx
+        d = _ensure_sensevoice()
+        # "en" for English captions: on "auto" a short or noisy English line
+        # can be heard as another language. Chinese keeps "auto" so mixed
+        # zh/en speech still decodes both scripts.
+        with _QuietCapture("CAPTION"):
+            self._rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+                model=str(d / "model.int8.onnx"), tokens=str(d / "tokens.txt"),
+                num_threads=max(1, int(threads)), use_itn=True, language=language)
+        _log("CAPTION", f"SenseVoice refine ready (language={language})")
+
+    def transcribe(self, audio) -> str:
+        st = self._rec.create_stream()
+        st.accept_waveform(_CAPTION_SAMPLE_RATE, audio)
+        self._rec.decode_stream(st)
+        text = (st.result.text or "").strip()
+        return "" if _REFINE_FOREIGN_SCRIPT.search(text) else text
+
+
+def _caption_refine_engine(lc_cfg: dict) -> str:
+    e = str(lc_cfg.get("refine_engine") or "sensevoice").strip().lower()
+    return e if e in ("sensevoice", "funasr") else "sensevoice"
+
+
+def _caption_refine_on(lc_cfg: dict) -> bool:
+    """Whether finalized lines get the offline second pass.
+
+    Chinese: either engine. English: SenseVoice only — the funasr engine is
+    paraformer-zh, which corrupted 53 of 56 English lines on a real session.
+    SenseVoice is multilingual; on a 60 s English clip replayed at 8 chunk
+    alignments it cut Nemotron's WER 6.0 -> 5.0 % (it hears whole words the
+    streaming model truncates, "disas" -> "disasters"), and its own errors —
+    names — are undone by `_merge_en_refine`."""
+    if not lc_cfg.get("refine", True):
+        return False
+    lang = _caption_language(lc_cfg)
+    if lang == "zh":
+        return True
+    if lang != "en":
+        return False    # no refine model / merge rules for other languages yet
+    return _caption_refine_engine(lc_cfg) == "sensevoice"
+
+
+# Audio from the end of the previous line prepended to an English refine:
+# the endpoint fires ~0.3-0.5 s after speech resumes (decoder lag), so the
+# first syllable of a line sits in the previous line's audio — without it
+# SenseVoice heard "Camus gave" as "Mu gave". Whatever it decodes from this
+# margin is dropped by `_merge_en_refine` (an unaligned edge).
+_CAPTION_REFINE_EN_PREROLL_SECS = 0.5
+
+_EN_TOKEN_EDGE = re.compile(r"^([^\w']*)(.*?)([^\w']*)$")
+
+
+def _en_token_parts(tok: str) -> "tuple[str, str, str]":
+    m = _EN_TOKEN_EDGE.match(tok)
+    return (m.group(1), m.group(2), m.group(3)) if m else ("", tok, "")
+
+
+def _en_stutter_of(word: str, longer: str) -> bool:
+    """`longer` is `word` with one chunk doubled — SenseVoice's stutter:
+    "Marriott" -> "Marriottt", "dickens" -> "dickckens",
+    "reformation" -> "reformformation"."""
+    w, l = word.lower(), longer.lower()
+    extra = len(l) - len(w)
+    if extra <= 0 or extra > len(w):
+        return False
+    for i in range(len(l) - 2 * extra + 1):
+        if l[i:i + extra] == l[i + extra:i + 2 * extra] and \
+                l[:i + extra] + l[i + 2 * extra:] == w:
+            return True
+    return False
+
+
+def _en_names_in(text: str) -> "set[str]":
+    """Words capitalized mid-sentence in a streaming line: names, remembered
+    for the session so a later lowercase "marriott" is protected too."""
+    toks = text.split()
+    out = set()
+    for k, t in enumerate(toks):
+        c = _en_token_parts(t)[1]
+        if k and toks[k - 1][-1:] not in ".?!" and c[:1].isupper() and len(c) >= 2:
+            out.add(c.lower())
+    return out
+
+
+def _merge_en_refine(stream: str, refined: str,
+                     protect: "set[str] | None" = None) -> str:
+    """Fold an offline re-decode of an English line into the streaming text.
+
+    The streaming text stays the skeleton — its punctuation, casing and line
+    boundaries are what the reader already saw. From the re-decode it takes:
+      * completions of truncated words ("disas" -> "disasters"),
+      * substitutions of ordinary words ("It argued" -> "He argued"),
+      * up to 3 words the stream skipped mid-line ("explored a similar").
+    It keeps the stream's word for names, which SenseVoice spells badly
+    ("Camus" -> "Camu", "Beauvoir" -> "Bouvois"): a capitalized word
+    mid-sentence, a capitalized sentence-initial word the re-decode only
+    respells, and any word in `protect` (hotwords, learned proper nouns).
+    Unaligned words at either edge come from the preroll margin or the next
+    line's onset and are dropped; a re-decode that barely aligns is ignored.
+    """
+    import difflib
+    s_tok = stream.split()
+    v_tok = refined.split()
+    if not s_tok or not v_tok:
+        return stream
+    protect = {w.lower() for w in (protect or ())}
+    s_core = [_en_token_parts(t)[1] for t in s_tok]
+    v_core = [_en_token_parts(t)[1] for t in v_tok]
+    sm = difflib.SequenceMatcher(None, [c.lower() for c in s_core],
+                                 [c.lower() for c in v_core], autojunk=False)
+    ops = sm.get_opcodes()
+    equal = [k for k, op in enumerate(ops) if op[0] == "equal"]
+    matched = sum(op[2] - op[1] for op in ops if op[0] == "equal")
+    if not equal or matched < 0.5 * len(s_tok):
+        return stream
+    first_eq, last_eq = equal[0], equal[-1]
+
+    def sentence_start(i: int) -> bool:
+        return i == 0 or s_tok[i - 1][-1:] in ".?!"
+
+    def guarded(i: int) -> bool:
+        """A name, acronym or hotword: SenseVoice's spelling is not trusted
+        ("AWS" -> "A", "Beauvoir" -> "Bouvois")."""
+        c = s_core[i]
+        return (c.lower() in protect
+                or (len(c) >= 2 and c.isupper())
+                or (c[:1].isupper() and not sentence_start(i)))
+
+    def pick(i: int, j: int) -> str:
+        """Stream token i vs re-decoded token j -> the token to show."""
+        sc, vc = s_core[i], v_core[j]
+        lead, _, trail = _en_token_parts(s_tok[i])
+        if not sc or not vc or sc.lower() == vc.lower():
+            return s_tok[i]
+        # Names first: SenseVoice also stutters a name ("Simone" ->
+        # "Simonemon"), which would otherwise pass as a completion.
+        if guarded(i):
+            return s_tok[i]
+        sl, vl = sc.lower(), vc.lower()
+        if (_en_stutter_of(sl, vl)                # "Marriottt"
+                or (sl.startswith(vl) and len(vl) < len(sl))   # "audiovis"
+                or (any(ch.isdigit() for ch in vc)
+                    and not any(ch.isdigit() for ch in sc))):
+            return s_tok[i]
+        ratio = difflib.SequenceMatcher(None, sl, vl).ratio()
+        if vl.startswith(sl):
+            # A 1-3 letter stream word is a whole word, not a truncation:
+            # live, "the misery" became "them three" ("the" -> "them").
+            if len(sl) < 4:
+                return s_tok[i]
+            word = vc                         # truncated word completed
+        elif sc[:1].isupper() and len(sc) >= 4 and ratio >= 0.5:
+            return s_tok[i]                   # sentence-initial name respelled
+        elif ratio < 0.5 and not (len(sl) <= 3 and len(vl) <= 3):
+            # A different word, not a respelling ("misery" -> "three"): the
+            # stream heard it in context and is the better bet. Short
+            # function words still swap ("It argued" -> "He argued").
+            return s_tok[i]
+        else:
+            word = vc
+        if sentence_start(i):
+            word = word[:1].upper() + word[1:]
+        elif word[:1].isupper() and not word.isupper() and sc[:1].islower():
+            word = word[:1].lower() + word[1:]
+        return lead + word + trail
+
+    out: "list[str]" = []
+    for k, (op, i1, i2, j1, j2) in enumerate(ops):
+        edge = k < first_eq or k > last_eq
+        if op == "equal" or op == "delete":
+            out.extend(s_tok[i1:i2])
+        elif op == "insert":
+            # "refuse? It argued" vs "refuse it. He argued" aligns the two
+            # "it"s and leaves "he" as an insert: when the word before the
+            # gap opens a sentence in the stream but closes one in the
+            # re-decode, the two disagree on the sentence break — skip.
+            misaligned = (i1 > 0 and sentence_start(i1 - 1)
+                          and v_tok[j1 - 1][-1:] in ".?!")
+            # "today read" vs "today day read": a word repeating the tail of
+            # the one before it is a stutter, not a skipped word.
+            prev = out[-1].lower() if out else ""
+            stutter = any(prev.rstrip(".,?!;:").endswith(v.lower())
+                          for v in v_core[j1:j2] if v)
+            digits = any(ch.isdigit() for v in v_core[j1:j2] for ch in v)
+            if (not edge and not misaligned and not stutter and not digits
+                    and j2 - j1 <= 3):
+                out.extend(c for c in (
+                    (vc if vc.isupper() else vc[:1].lower() + vc[1:])
+                    for vc in v_core[j1:j2]) if c)
+        elif edge:
+            # Only completions at the edges, paired from the aligned side.
+            n = min(i2 - i1, j2 - j1)
+            pairs = ([(i1 + d, j1 + d) for d in range(n)] if k > last_eq
+                     else [(i2 - 1 - d, j2 - 1 - d) for d in range(n)])
+            done = dict(pairs)
+            for i in range(i1, i2):
+                j = done.get(i)
+                if j is not None and not guarded(i) and v_core[j].lower().startswith(
+                        s_core[i].lower()) and len(v_core[j]) > len(s_core[i]):
+                    out.append(pick(i, j))
+                else:
+                    out.append(s_tok[i])
+        elif i2 - i1 == j2 - j1:
+            out.extend(pick(i1 + d, j1 + d) for d in range(i2 - i1))
+        elif (any(guarded(i) for i in range(i1, i2))
+              # "smartphones" vs "smart phones": same letters, only spacing
+              or "".join(s_core[i1:i2]).lower() == "".join(v_core[j1:j2]).lower()
+              or any(ch.isdigit() for v in v_core[j1:j2] for ch in v)):
+            out.extend(s_tok[i1:i2])
+        else:
+            # Different word counts ("sentimentiment" vs "sentiment", "less
+            # able" vs "lessable"): take the re-decode, keep the block's edge
+            # punctuation and the sentence-initial capital.
+            lead = _en_token_parts(s_tok[i1])[0]
+            trail = _en_token_parts(s_tok[i2 - 1])[2]
+            words = [c if c.isupper() else c[:1].lower() + c[1:]
+                     for c in v_core[j1:j2] if c]
+            if not words:
+                out.extend(s_tok[i1:i2])
+                continue
+            if sentence_start(i1):
+                words[0] = words[0][:1].upper() + words[0][1:]
+            words[0] = lead + words[0]
+            words[-1] = words[-1] + trail
+            out.extend(words)
+    return " ".join(out)
+
+
 # FunASR short name → (ModelScope id, display name, MB). Mirrors funasr's own
 # download/name_maps_from_hub.py for the names this tool configures.
 _FUNASR_MODEL_INFO = {
@@ -5908,6 +6757,164 @@ _FUNASR_MODEL_INFO = {
     "cam++": ("iic/speech_campplus_sv_zh-cn_16k-common", "cam++", 28),
 }
 # Streaming caption models, keyed by archive stem → (display name, MB).
+# English caption punctuation. The Nemotron streaming recognizer hardly
+# punctuates conversational speech: a 150 s English meeting replay gave 4
+# marks across 18 lines, and none at a line end (the endpoint fires on
+# silence, before the model would emit the period). Chinese lines get theirs
+# from the refine pass's ct-punc; English skips the funasr refine (paraformer-zh corrupts
+# English), so English lines were one unbroken run of words.
+# Measured on the same 18 lines:
+#   * FunASR ct-punc (the zh refine model, PyTorch): good sentence breaks but
+#     splits words it does not know ("Y eah", "G oo gle ,,"), rewrites
+#     acronyms ("AWS" -> "Aws"), ~620 ms/line and +1.8 GB RSS. Rejected.
+#   * sherpa-onnx online-punct-en (CNN-BiLSTM, int8): 7 ms/line, +41 MB.
+#     Its commas and sentence breaks are usable; its casing is not ("SO",
+#     "UH", "EUROPEAN"), so only its punctuation is taken and the
+#     recognizer's own casing is kept.
+_EN_PUNCT_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/"
+                 "punctuation-models/sherpa-onnx-online-punct-en-2024-08-06.tar.bz2")
+_EN_PUNCT_STEM = "sherpa-onnx-online-punct-en-2024-08-06"
+# A line that ends on one of these was cut mid-sentence by a pause ("…the
+# point is about"), so it gets no closing period.
+_EN_PUNCT_OPEN_ENDS = frozenset((
+    "a", "an", "the", "and", "or", "but", "so", "to", "of", "about", "for",
+    "with", "in", "on", "at", "from", "by", "as", "that", "because", "if",
+    "then", "than", "is", "are", "was", "were", "be", "we", "i", "you",
+    "they", "he", "she", "it's", "uh", "um", "my", "our", "your", "their",
+    "this", "these", "those", "which", "who", "when", "where", "like",
+    # Prepositions and modals no sentence ends on — live: an endpoint that
+    # fired mid-sentence closed "…they turn into." and the pane counted it
+    # as a sentence end for paragraphing.
+    "into", "onto", "upon", "toward", "towards", "through", "during",
+    "without", "within", "between", "among", "can", "could", "will",
+    "would", "should", "may", "might", "must", "its"))
+_EN_PUNCT_MARK = re.compile(r"[,.?!;:]+$")
+
+
+_EN_WORD = re.compile(r"[A-Za-z][A-Za-z'’-]*")
+# The recognizer sometimes opens a line with the previous sentence's closing
+# mark (".. The study strengthens…") — it emits the period once it hears the
+# next word, which is after the line break.
+_EN_LEAD_PUNCT = re.compile(r"^[\s.,;:!?…]+")
+
+
+def _caption_untitle_en(text: str, proper: "set[str]") -> str:
+    """Undo Title Case Drift in an English caption line.
+
+    Nemotron sometimes slides into capitalizing every word for a stretch
+    ("Marriott Argues That People Today Read Less Often And Less Well").
+    A line where most words (>= 6 of them) start upper-case is lower-cased
+    word by word, keeping: acronyms (AWS), "I", the first word, and names
+    seen capitalized mid-sentence in normal lines this session (`proper`,
+    which this call also learns from when the line is NOT title-cased).
+    """
+    words = _EN_WORD.findall(text)
+    if not words:
+        return text
+    caps = [w for w in words if w[0].isupper()]
+    if len(words) < 6 or len(caps) < 0.6 * len(words):
+        prev_end = True
+        for m in re.finditer(r"[A-Za-z][A-Za-z'’-]*|[.?!]", text):
+            tok = m.group(0)
+            if tok in ".?!":
+                prev_end = True
+                continue
+            if not prev_end and tok[0].isupper() and not tok.isupper():
+                proper.add(tok)
+            prev_end = False
+        return text
+    first = True
+
+    def fix(m):
+        nonlocal first
+        w = m.group(0)
+        keep = (first or (w.isupper() and len(w) > 1) or w == "I"
+                or w.startswith("I'")
+                or w in proper or not w[0].isupper())
+        first = False
+        return w if keep else w[0].lower() + w[1:]
+    return _EN_WORD.sub(fix, text)
+
+
+def _caption_punctuate_en(text: str, model=None, close: bool = True,
+                          cap_first: bool = True) -> str:
+    """Punctuate one finalized English caption line.
+
+    `model(lowercased_words) -> str` is the punctuation model (None = not
+    loaded yet: only the closing period is added). The model sees lowercase
+    input — its own casing is unreliable — and only the mark it puts after
+    each word is kept; marks the recognizer already produced win. The line
+    then gets sentence case after . ? ! and a closing period unless it
+    already has one or ends on a word that leaves the sentence open.
+    `close=False` (the line still being spoken) adds no closing period and
+    leaves the text alone when there is no model.
+    """
+    words = text.split()
+    if not words or (model is None and not close):
+        return text
+    bare = [_EN_PUNCT_MARK.sub("", w) or w for w in words]
+    marks = [(_EN_PUNCT_MARK.search(w).group(0)
+              if _EN_PUNCT_MARK.search(w) else "") for w in words]
+    if model is not None:
+        try:
+            out = str(model(" ".join(b.lower() for b in bare)) or "").split()
+        except Exception as e:
+            _log("CAPTION", f"en punct failed: {type(e).__name__}: {e}")
+            out = []
+        if len(out) == len(words):   # one output word per input word
+            for i, o in enumerate(out):
+                if not marks[i]:
+                    m = _EN_PUNCT_MARK.search(o)
+                    marks[i] = m.group(0)[0] if m else ""
+    if not close and not _EN_PUNCT_MARK.search(words[-1]) and marks[-1][:1] in (".", "?", "!"):
+        # The line goes on in the next one (20 s cap cut / in-flight
+        # partial) and the model cannot see it: live, "…enjoy the world's
+        # wonders." | "and squeeze…" read as a sentence end and the pane
+        # broke the paragraph there.
+        marks[-1] = ""
+    res = [b + m for b, m in zip(bare, marks)]
+    for i in range(1, len(res)):
+        if res[i - 1][-1:] in ".?!" and res[i][:1].islower():
+            res[i] = res[i][0].upper() + res[i][1:]
+    if cap_first:
+        res[0] = res[0][:1].upper() + res[0][1:]
+    if close and res[-1][-1:] not in ".?!":
+        last = res[-1].rstrip(",;:")
+        if last.lower() not in _EN_PUNCT_OPEN_ENDS:
+            last += "."
+        res[-1] = last
+    return " ".join(res)
+
+
+class _EnCaptionPunct:
+    """sherpa-onnx online-punct-en, loaded once (cached like the ASR)."""
+
+    def __init__(self, model_dir: Path):
+        import sherpa_onnx
+        cfg = sherpa_onnx.OnlinePunctuationConfig(
+            model_config=sherpa_onnx.OnlinePunctuationModelConfig(
+                cnn_bilstm=str(model_dir / "model.int8.onnx"),
+                bpe_vocab=str(model_dir / "bpe.vocab"),
+                num_threads=1))
+        self._p = sherpa_onnx.OnlinePunctuation(cfg)
+        self._lock = threading.Lock()
+
+    def __call__(self, text: str) -> str:
+        with self._lock:
+            return self._p.add_punctuation_with_case(text)
+
+
+def _load_en_punct() -> "_EnCaptionPunct":
+    key = ("punct-en",)
+    punct = _caption_backend_cache.get(key)
+    if punct is None:
+        punct = _EnCaptionPunct(
+            _ensure_sherpa_model(_EN_PUNCT_URL, marker="model.int8.onnx"))
+        _caption_backend_cache[key] = punct
+        _log("CAPTION", "en punctuation model ready")
+    return punct
+
+
 _SHERPA_MODEL_INFO = {
     "sherpa-onnx-streaming-paraformer-bilingual-zh-en":
         ("Streaming Paraformer zh-en", 230),
@@ -5919,15 +6926,17 @@ _SHERPA_MODEL_INFO = {
         ("Zipformer zh-en 2023", 530),
     **{f"sherpa-onnx-nemotron-speech-streaming-en-0.6b-{ms}ms-int8-2026-04-25":
        ("Nemotron Speech EN 0.6B", 630) for ms in (80, 160, 560, 1120)},
+    **{f"sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-{ms}ms-int8-2026-06-11":
+       ("Nemotron 3.5 ASR 0.6B", 650) for ms in (80, 160, 320, 560, 1120)},
+    _EN_PUNCT_STEM: ("English punctuation", 30),
 }
 _GGUF_MODEL_INFO = {
+    "Hy-MT3-1.8B-Q4_K_M.gguf": ("Hy-MT3 1.8B", 1350),
     "HY-MT1.5-1.8B-Q4_K_M.gguf": ("HY-MT 1.5 1.8B", 1100),
-    "qwen2.5-1.5b-instruct-q4_k_m.gguf": ("Qwen2.5 1.5B", 1000),
 }
 _HF_MODEL_INFO = {
     "Helsinki-NLP/opus-mt-zh-en": ("opus-mt zh→en", 300),
     "Helsinki-NLP/opus-mt-en-zh": ("opus-mt en→zh", 300),
-    "facebook/nllb-200-distilled-600M": ("NLLB-200 600M", 2400),
 }
 _MODEL_WEIGHT_SUFFIXES = (".pt", ".bin", ".onnx", ".safetensors")
 
@@ -5997,7 +7006,10 @@ def _dedupe_models(items) -> "list[tuple[str, int]]":
 
 def _models_missing_for_transcription(cfg: dict) -> "list[tuple[str, int]]":
     """Models the offline transcription step would download right now."""
-    if (cfg.get("transcribe_provider") or "funasr") != "funasr":
+    provider = _resolve_transcribe_provider(cfg.get("transcribe_provider"), cfg)
+    if provider in _LOCAL_STT:
+        return _models_missing_for_local_stt(provider, _diarize_on(cfg))
+    if provider != "funasr":
         return []
     f = _deep_merge(DEFAULT_CONFIG["stt"], cfg.get("stt", {})).get("funasr", {})
     return _dedupe_models(_funasr_model_missing(n) for n in (
@@ -6014,30 +7026,32 @@ def _models_missing_for_captions(cfg: dict, lc_cfg: dict) -> "list[tuple[str, in
         stem = _caption_asr_model_url(lc_cfg).rsplit("/", 1)[-1].removesuffix(".tar.bz2")
         if not (CONFIG_DIR / "models" / stem / "tokens.txt").exists():
             items.append(_SHERPA_MODEL_INFO.get(stem, (stem, 0)))
+    if (lc_cfg.get("en_punct", True) and _caption_language(lc_cfg) == "en"
+            and not (CONFIG_DIR / "models" / _EN_PUNCT_STEM
+                     / "model.int8.onnx").exists()):
+        items.append(_SHERPA_MODEL_INFO[_EN_PUNCT_STEM])
     if _caption_mt_active(lc_cfg):
         provider = (lc_cfg.get("mt_provider") or "default").strip().lower()
-        if provider == "qwen":
-            items.append(_gguf_model_missing(lc_cfg.get("qwen") or {},
-                                             "qwen2.5-1.5b-instruct-q4_k_m.gguf"))
-        elif provider in ("hymt", "hy-mt"):
+        if provider in ("hymt", "hy-mt") + _RETIRED_MT_PROVIDERS:
             items.append(_gguf_model_missing(lc_cfg.get("hymt") or {},
-                                             "HY-MT1.5-1.8B-Q4_K_M.gguf"))
-        elif provider == "nllb":
-            items.append(_hf_model_missing((lc_cfg.get("nllb") or {}).get(
-                "mt_model", "facebook/nllb-200-distilled-600M")))
+                                             "Hy-MT3-1.8B-Q4_K_M.gguf"))
         else:
             items.append(_hf_model_missing(
                 lc_cfg.get("mt_zh_en", "Helsinki-NLP/opus-mt-zh-en")))
             items.append(_hf_model_missing(
                 lc_cfg.get("mt_en_zh", "Helsinki-NLP/opus-mt-en-zh")))
-    if lc_cfg.get("refine", True) and _caption_language(lc_cfg) == "zh":
+    if (_caption_refine_on(lc_cfg)
+            and _caption_refine_engine(lc_cfg) == "sensevoice"):
+        if not _sensevoice_ready():
+            items.append(("SenseVoice Small", 230))
+    elif lc_cfg.get("refine", True) and _caption_language(lc_cfg) == "zh":
         f = _deep_merge(DEFAULT_CONFIG["stt"], cfg.get("stt", {})).get("funasr", {})
         items += [_funasr_model_missing(n) for n in (
             f.get("model", "paraformer-zh"), f.get("vad_model", "fsmn-vad"),
             f.get("punc_model", "ct-punc"))]
     sid = lc_cfg.get("speaker_id") or {}
-    if sid.get("enabled", True):
-        items.append(_funasr_model_missing((sid.get("model") or "cam++").strip()))
+    if sid.get("enabled", True) and not _spk_onnx_path().exists():
+        items.append(("cam++ 声纹", _SPK_ONNX_MB))
     return _dedupe_models(items)
 
 
@@ -6256,11 +7270,71 @@ def _pick_model_file(model_dir: Path, stem: str) -> str:
     raise RuntimeError(f"no {stem}*.onnx found in {model_dir}")
 
 
+# Warm-up audio fed to the recognizer after every endpoint reset (and at
+# stream creation). `reset()` restarts the streaming encoder from an empty
+# cache, so the first words after it were decoded cold — the live symptom was
+# "At the end of our conversation" -> "Action", "He was always pitching" ->
+# "He was pitching". Measured on 16 known sentences x 5 voices (1.6 s pauses,
+# one endpoint per sentence): errors in the first 3 words of a sentence 9.6 %
+# -> 3.3 %, rest of the sentence 4.1 % -> 3.1 %. Re-feeding the last second
+# the recognizer already heard (the silence that triggered the endpoint)
+# keeps the stream's timing honest and costs ~0.15 s of decode per line.
+_CAPTION_PREROLL_SECS = 1.0
+# Backstop recognizer reset for a transducer that never hears a pause; the
+# configured rule3 is applied as a soft cut instead (see `accept`).
+_CAPTION_HARD_RULE3_SECS = 300.0
+# At the line-length cap, close the line after its last sentence end when
+# that end lies in the line's second half (the rest — at most ~half a line
+# — opens the next line). Live 2026-12-13 11:10: a continuously read text
+# never paused long enough for an endpoint, every line was a 20 s cap cut
+# at a word boundary, none ended a sentence, and the paragraph rule (break
+# only after a sentence end) never fired: one 2000-char paragraph.
+_CAPTION_SOFT_CUT_SENTENCE_FROM = 0.5
+# "Mr." / "Dr." … are not sentence ends.
+_CAPTION_ABBREVIATIONS = frozenset(
+    "mr mrs ms dr st jr sr vs etc prof inc ltd co no vol fig approx".split())
+_CAPTION_SENTENCE_MARK = re.compile(r"[.?!](?=\s)|[。？！](?=\S)")
+
+
+def _caption_sentence_cut(line: str, start_frac: float = _CAPTION_SOFT_CUT_SENTENCE_FROM) -> int:
+    """Index just after the last sentence end in `line` that lies at or past
+    `start_frac` of its length and has words after it; -1 if none. The
+    final mark is never chosen: the line's last word may still change."""
+    best = -1
+    for m in _CAPTION_SENTENCE_MARK.finditer(line):
+        end = m.end()
+        if end < len(line) * start_frac:
+            continue
+        if m.group() == ".":
+            word = re.search(r"([A-Za-z]+)$", line[:m.start()])
+            if word and (word.group(1).lower() in _CAPTION_ABBREVIATIONS
+                         or len(word.group(1)) == 1):    # "U.S." initials
+                continue
+        if line[end:].strip():
+            best = end
+    return best
+
+
 class _SherpaCaptionASR:
-    """Streaming caption ASR on sherpa-onnx: `zh_model` for `language: "zh"`
-    (streaming paraformer by default, or a zipformer), Nemotron Speech
-    Streaming EN for `language: "en"`. Transducers and the paraformer share
+    """Streaming caption ASR on sherpa-onnx, the model `asr_models` routes
+    the caption language to: streaming paraformer / zipformer (zh),
+    Nemotron Speech EN (en), multilingual Nemotron 3.5 (other languages). Transducers and the paraformer share
     the OnlineRecognizer stream API, so one class drives all of them."""
+
+    # Class defaults so a half-built instance (tests build one without
+    # __init__) still runs accept(): no warm-up tail yet, nothing pre-rolled.
+    _tail = None
+    preroll_secs = 0.0
+    model_name = ""
+    _stream_lang = ""
+    _rule3 = 20.0
+    _soft_cut = False     # transducer: rule3 is a soft cut, not a reset
+    _soft_off = 0         # chars of `_clean_hyp` already emitted as finals
+    # True when the line just emitted was cut by the rule3 length cap (the
+    # speaker was mid-sentence), read by the engine's finalize.
+    last_cut_forced = False
+    # True when that cap cut landed on a sentence end (logged as cap-sent).
+    last_cut_sentence = False
 
     def __init__(self, lc_cfg: dict, emit_partial, emit_final, hotword: str = "",
                  phrases: "list[str] | None" = None):
@@ -6274,8 +7348,20 @@ class _SherpaCaptionASR:
             ) from e
         model_dir = _caption_asr_model_dir(lc_cfg)
         self.model_name = model_dir.name
-        _log("CAPTION", f"streaming ASR model: {model_dir.name}")
+        # Multilingual Nemotron 3.5 takes the language per stream ("" = auto).
+        # Auto is the default: pinning "en" measured slightly WORSE on the
+        # 2.5-min English clip (WER 2.3 % auto vs 3.1 % pinned; the raw model
+        # 3.4 vs 3.7 %). `nemotron_language` pins it ("session" = the caption
+        # language) when auto misfires. A pin is strong: "ja" on English
+        # audio decoded nothing at all.
+        pin = str(lc_cfg.get("nemotron_language") or "").strip().lower()
+        if pin == "session":
+            pin = _caption_language(lc_cfg)
+        self._stream_lang = pin if "nemotron-3.5" in model_dir.name else ""
+        _log("CAPTION", f"streaming ASR model: {model_dir.name}"
+             + (f" (language={self._stream_lang})" if self._stream_lang else ""))
         ep = _caption_endpoint_rules(lc_cfg)
+        self._rule3 = float(ep.get("rule3_min_utterance_length", 20.0))
         terms = _hotword_term_list(hotword, phrases)
         # Kept for `_caption_fix_case`: the 2023 zipformer emits English in
         # ALL CAPS, and the configured spelling of a hotword must survive the
@@ -6298,6 +7384,14 @@ class _SherpaCaptionASR:
                 f"{k.split('_min_')[0]}={v}" for k, v in sorted(ep.items())))
             self._init_session_state()
             return
+        # Transducer (Nemotron EN, zipformer): rule3 — the line-length cap —
+        # becomes a SOFT cut done here (`accept`), not a recognizer reset.
+        # A reset at 20 s lands mid-speech in a monologue: the words in the
+        # model's look-ahead were dropped or came back on the next line, and
+        # the next line started cold. A transducer's output is append-only,
+        # so the line can be closed at a word boundary while the stream runs
+        # on. The recognizer keeps a far cap only as a backstop.
+        self._soft_cut = True
         kwargs = dict(
             tokens=str(model_dir / "tokens.txt"),
             encoder=_pick_model_file(model_dir, "encoder"),
@@ -6308,7 +7402,7 @@ class _SherpaCaptionASR:
             feature_dim=80,
             enable_endpoint_detection=True,
             decoding_method="greedy_search",
-            **ep,
+            **dict(ep, rule3_min_utterance_length=_CAPTION_HARD_RULE3_SECS),
         )
         _log("CAPTION", "endpoint rules: " + " ".join(
             f"{k.split('_min_')[0]}={v}" for k, v in sorted(ep.items())))
@@ -6319,9 +7413,22 @@ class _SherpaCaptionASR:
         self._rec = sherpa_onnx.OnlineRecognizer.from_transducer(**kwargs)
         self._init_session_state()
 
+    def _new_stream(self):
+        st = self._rec.create_stream()
+        if "nemotron-3.5" in getattr(self, "model_name", ""):
+            # sherpa-onnx 1.x loads the 3.5 export but decodes it badly
+            # (measured WER 14.8 % vs 3.4 % on 2.0.4) — refuse, don't degrade.
+            if not hasattr(st, "set_option"):
+                raise RuntimeError(
+                    "Nemotron 3.5 需要 sherpa-onnx >= 2.0：python3 -m pip install -U sherpa-onnx")
+            if self._stream_lang:
+                st.set_option("language", self._stream_lang)
+        return st
+
     def _init_session_state(self):
-        self._stream = self._rec.create_stream()
+        self._stream = self._new_stream()
         self._seg_audio: list = []
+        self._tail = np.zeros(0, dtype=np.float32)
         # `_raw_hyp` mirrors what the recognizer last returned (needed to
         # isolate each chunk's delta); `_clean_hyp` is our boundary-deduped
         # version, which is what gets displayed. They diverge on purpose —
@@ -6337,25 +7444,68 @@ class _SherpaCaptionASR:
         """Rebind a cached instance to a new engine + fresh decoding stream."""
         self._emit_partial = emit_partial
         self._emit_final = emit_final
-        self._stream = self._rec.create_stream()
+        self._stream = self._new_stream()
         self._seg_audio: list = []
+        self._tail = np.zeros(0, dtype=np.float32)
+        self._soft_off = 0
         self._raw_hyp = ""
         self._clean_hyp = ""
         self.decode_secs = 0.0
         self.audio_secs = 0.0
 
-    def _take_seg_audio(self) -> "np.ndarray":
+    def _seg_secs(self) -> float:
+        return sum(len(a) for a in self._seg_audio) / _CAPTION_SAMPLE_RATE
+
+    def _take_seg_audio(self, frac: float = 1.0) -> "np.ndarray":
+        """The line's audio; with frac < 1 only that leading share, the rest
+        staying for the next line (a sentence cut hands it the line's tail
+        words — split by character share, an estimate)."""
         audio = (
             np.concatenate(self._seg_audio)
             if self._seg_audio else np.zeros(0, dtype=np.float32)
         )
-        self._seg_audio = []
-        return audio
+        if frac >= 1.0 or not audio.size:
+            self._seg_audio = []
+            return audio
+        n = int(audio.size * max(0.0, frac))
+        self._seg_audio = [audio[n:]] if n < audio.size else []
+        return audio[:n]
+
+    def _warm_up(self) -> None:
+        """Feed the last second heard again after a reset, so the next line's
+        first words are not decoded from an empty encoder cache. Whatever it
+        decodes (only possible after a forced rule3 cut mid-speech) was shown
+        already: it becomes the baseline `_advance_hypothesis` diffs against.
+        At stream start there is no tail yet, so nothing is fed — a session
+        opens on room noise before anyone speaks anyway."""
+        if not _CAPTION_PREROLL_SECS or self._tail is None or not self._tail.size:
+            return
+        self._stream.accept_waveform(_CAPTION_SAMPLE_RATE, self._tail)
+        t0 = time.perf_counter()
+        while self._rec.is_ready(self._stream):
+            self._rec.decode_stream(self._stream)
+        self.decode_secs += time.perf_counter() - t0
+        self.preroll_secs = self._tail.size / _CAPTION_SAMPLE_RATE
+        self._raw_hyp = self._rec.get_result(self._stream).strip()
+        self._clean_hyp = ""
+        if self._raw_hyp:
+            # This text becomes the diff baseline and is never shown. Right
+            # after a pause endpoint it should be empty or a repeat of the
+            # line just closed; anything else is words dropped from the next
+            # line (suspected live: "…at impro." / "Seasonal depress." lost
+            # "the symptoms of" in between).
+            _log("CAPTION", f"warm-up baseline (hidden) "
+                            f"{_review_log_text(self._raw_hyp)}")
 
     def accept(self, samples: "np.ndarray"):
         if samples.size:
             self._stream.accept_waveform(_CAPTION_SAMPLE_RATE, samples)
             self._seg_audio.append(np.asarray(samples, dtype=np.float32))
+            keep = int(_CAPTION_PREROLL_SECS * _CAPTION_SAMPLE_RATE)
+            if keep:
+                prev = self._tail if self._tail is not None else samples[:0]
+                self._tail = np.concatenate(
+                    [prev, np.asarray(samples, dtype=np.float32)])[-keep:]
             # Safety cap: sherpa's rule3 endpoint bounds utterances (~20 s),
             # but never let the refine buffer grow unboundedly regardless.
             excess = (
@@ -6369,13 +7519,46 @@ class _SherpaCaptionASR:
         while self._rec.is_ready(self._stream):
             self._rec.decode_stream(self._stream)
         self.decode_secs += time.perf_counter() - t0
-        text = _caption_fix_case(self._advance_hypothesis(), self._hotwords)
+        full = _caption_fix_case(self._advance_hypothesis(), self._hotwords)
+        text = full[self._soft_off:].strip()
         if self._rec.is_endpoint(self._stream):
+            # A pause (rule1/rule2) — or the far backstop cap.
             audio = self._take_seg_audio()
+            self.last_cut_forced = self.last_cut_sentence = False
             if text:
                 self._emit_final(text, audio)
             self._rec.reset(self._stream)
             self._raw_hyp = self._clean_hyp = ""
+            self._soft_off = 0
+            self.preroll_secs = 0.0
+            if self._soft_cut:
+                # The last second is the silence that ended the line.
+                self._warm_up()
+        elif (self._soft_cut and text
+              and self._seg_secs() >= self._rule3):
+            # Line-length cap while the speaker keeps talking: close the line
+            # after its last sentence end when one sits in the second half
+            # (`_caption_sentence_cut`), else at the last word boundary; the
+            # stream is NOT reset, so no word is dropped or repeated and the
+            # next line does not start cold. What follows the cut (possibly
+            # a half-decoded word) opens the next line.
+            line = full[self._soft_off:]
+            at = _caption_sentence_cut(line)
+            sentence = at > 0
+            cut = self._soft_off + at if sentence else full.rfind(" ")
+            if cut > self._soft_off:
+                head = full[self._soft_off:cut].strip()
+                # A sentence cut ends the sentence: the line closes normally.
+                self.last_cut_forced = not sentence
+                self.last_cut_sentence = sentence
+                frac = (cut - self._soft_off) / max(len(line), 1) if sentence else 1.0
+                self._emit_final(head, self._take_seg_audio(frac))
+                self._soft_off = cut
+                rest = full[cut:].strip()
+                if rest:
+                    self._emit_partial(rest)
+            else:
+                self._emit_partial(text)
         elif text:
             self._emit_partial(text)
 
@@ -6396,10 +7579,13 @@ class _SherpaCaptionASR:
         return self._clean_hyp
 
     def flush(self):
-        text = _caption_fix_case(self._advance_hypothesis(), self._hotwords)
+        full = _caption_fix_case(self._advance_hypothesis(), self._hotwords)
+        text = full[self._soft_off:].strip()
+        self.last_cut_forced = self.last_cut_sentence = False
         if text:
             self._emit_final(text, self._take_seg_audio())
         self._raw_hyp = self._clean_hyp = ""
+        self._soft_off = 0
 
 
 class _MarianCaptionMT:
@@ -6444,336 +7630,6 @@ class _MarianCaptionMT:
                 no_repeat_ngram_size=_MT_NO_REPEAT_NGRAM,
                 repetition_penalty=_MT_REPETITION_PENALTY)
         return tok.decode(out[0], skip_special_tokens=True)
-
-
-class _NLLBCaptionMT:
-    """Optional MT backend: NLLB-200-distilled-600M, bidirectional zh↔en.
-
-    Reachable via `live_captions.mt_provider = "nllb"`. Slower than opus-mt
-    (760-1200 ms vs 120-150 ms per line, measured) but stronger on some
-    domain terminology, so it stays selectable now that the accurate MODE
-    that used to bundle it is gone.
-    """
-
-    def __init__(self, lc_cfg: dict):
-        model_id = (lc_cfg.get("nllb") or {}).get(
-            "mt_model", "facebook/nllb-200-distilled-600M"
-        )
-        try:
-            from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
-        except ImportError as e:
-            raise RuntimeError(
-                "字幕翻译需要 transformers：python3 -m pip install transformers"
-            ) from e
-        with _QuietCapture("CAPTION"):
-            self._tok = AutoTokenizer.from_pretrained(model_id)
-            self._mdl = AutoModelForSeq2SeqLM.from_pretrained(model_id)
-            self._mdl.eval()
-        if bool((lc_cfg.get("nllb") or {}).get("mt_int8", True)):
-            # Dynamic int8 quantization of the Linear layers: 2-4× faster
-            # sentence latency on CPU with minor quality loss — the
-            # difference between "…" backlogs and usable live translation.
-            try:
-                import torch
-                self._mdl = torch.quantization.quantize_dynamic(
-                    self._mdl, {torch.nn.Linear}, dtype=torch.qint8)
-                _log("CAPTION", "NLLB dynamic int8 quantization applied")
-            except Exception as e:
-                _log("CAPTION", f"NLLB int8 quantization skipped: "
-                                f"{type(e).__name__}: {e}")
-
-    def translate(self, text: str) -> str:
-        import torch
-        src, tgt = (
-            ("eng_Latn", "zho_Hans")
-            if _caption_is_english(text) else ("zho_Hans", "eng_Latn")
-        )
-        self._tok.src_lang = src
-        batch = self._tok([text], return_tensors="pt", truncation=True, max_length=512)
-        with torch.no_grad():
-            out = self._mdl.generate(
-                **batch,
-                forced_bos_token_id=self._tok.convert_tokens_to_ids(tgt),
-                num_beams=1,
-                no_repeat_ngram_size=_MT_NO_REPEAT_NGRAM,
-                repetition_penalty=_MT_REPETITION_PENALTY,
-            )
-        return self._tok.decode(out[0], skip_special_tokens=True)
-
-
-_GLOSSARY_SPAN_RE = re.compile(r"[A-Za-z0-9]+")
-_GLOSSARY_MIXED_RE = re.compile(
-    r"[一-鿿]{0,2}[A-Za-z0-9]+[一-鿿]{0,2}")
-
-
-def _glossary_candidates(text: str, hotwords: "list[str]",
-                        limit: int = 12) -> "list[str]":
-    """Pick the hotwords worth showing the caption model for THIS line.
-
-    Dumping the whole hotword table (which auto-grows to
-    `hotwords.max_count`, 100 by default) into the prompt is what makes a
-    1.5B model invent semantic relations between unrelated terms. So only
-    terms the line plausibly contains get injected:
-
-    * literal containment (case-insensitive) — the term survived ASR intact;
-    * fuzzy match against the line's alnum / CJK-flanked-alnum spans — the
-      term got mangled, e.g. `拆特ops` still shares "ops" with `ChatOps`
-      (SequenceMatcher 0.6), which is exactly the case correction exists for.
-
-    Fuzzy matching needs ASCII to latch onto: a pure-CJK homophone
-    (`李雷` → `里雷`) shares no characters and would need pinyin, so those
-    terms are literal-match only. Literal hits rank first, then fuzzy hits by
-    descending similarity; the list is capped at `limit`.
-    """
-    import difflib
-    words = [w for w in (hotwords or []) if len(w) >= 2]
-    if not words or not text:
-        return []
-    low = text.lower()
-    spans = {
-        s.lower() for s in
-        _GLOSSARY_SPAN_RE.findall(text) + _GLOSSARY_MIXED_RE.findall(text)
-        if len(s) >= 3
-    }
-    literal = [w for w in words if w.lower() in low]
-    if _caption_is_english(text):
-        # Fuzzy matching is for ASR-mangled CJK-mixed terms (拆特ops →
-        # ChatOps). On an English line it is pure noise: English words share
-        # 3-character runs with unrelated hotwords constantly — measured on
-        # the real 100-term table, "Now we were told about this RFP around
-        # four day" matched Acme (were/ere), and "…they've ked us to
-        # commit…" pulled in eight terms. Literal hits only here.
-        return literal[:max(1, limit)]
-    # Fuzzy matching exists to recover terms the ASR mangled. A span that
-    # already matched a term literally is spelled correctly, so it needs no
-    # candidates — without this, `用 LangGraph` also dragged in LangSmith,
-    # LangChain and LangFuse just for sharing the "lang" prefix.
-    spans = {
-        s for s in spans
-        if not any(s in w.lower() or w.lower() in s for w in literal)
-    }
-    fuzzy = []
-    for w in words:
-        wl = w.lower()
-        if wl in low:
-            continue
-        if not any(c.isascii() and c.isalnum() for c in w):
-            continue  # pure CJK: no ASCII anchor for a fuzzy comparison
-        best = 0.0
-        for s in spans:
-            m = difflib.SequenceMatcher(None, wl, s)
-            # A shared run of ≥3 characters is what makes a near-miss
-            # credible. Ratio alone is too loose on short spans: measured on
-            # a real 100-term table, "dora" pulled in RMA (0.57) and
-            # Portland (0.50) purely on scattered single-letter matches.
-            if m.find_longest_match(0, len(wl), 0, len(s)).size < 3:
-                continue
-            best = max(best, m.ratio())
-        if best >= 0.45:
-            fuzzy.append((best, w))
-    fuzzy.sort(key=lambda p: -p[0])
-    return (literal + [w for _, w in fuzzy])[:max(1, limit)]
-
-
-# GBNF grammar for the qwen fix+translate call. The decoder itself then
-# guarantees the shape `_parse_fix_mt` expects, which structurally kills two
-# of the observed failure modes: leaked prompt/example text before the 修正
-# line, and infinite repetition (each line is length-bounded).
-#
-# Measured cost on M2 Metal (Qwen2.5-1.5B q4_K_M, min of 3 runs): 1.22 s →
-# 1.80 s per finalized line. Prompt length is NOT the factor — few-shot vs
-# zero-shot came out at 1.15 s vs 1.22 s — it's the per-token vocab filtering.
-# Only the fix path pays it; plain `translate` (which also serves partials)
-# stays unconstrained.
-_FIX_MT_GRAMMAR = r"""
-root ::= "修正：" line "\n" "翻译：" line
-line ::= [^\n]{1,400}
-"""
-
-
-def _parse_fix_mt(out: str, original: str) -> "tuple[str, str]":
-    """Parse the caption_fix_mt reply (two lines: 修正：… / 翻译：…).
-
-    Defensive against a small model ignoring the contract: when no 翻译：
-    line is found, the whole reply is treated as a plain translation and
-    the source line is left untouched. The corrected line must be a
-    *minimal edit* of the original — length within 0.66x–2.0x (catches
-    dropped clauses / hallucinated additions, which pure similarity
-    misses because a bare prefix still scores high) AND SequenceMatcher
-    similarity ≥ 0.5 (catches a translation or rewrite masquerading as
-    the correction). Anything suspicious → keep the raw ASR line.
-    """
-    import difflib
-    fixed = ""
-    trans = ""
-    for line in (out or "").splitlines():
-        s = line.strip()
-        if s.startswith(("修正：", "修正:")):
-            fixed = s[3:].strip()
-        elif s.startswith(("翻译：", "翻译:")):
-            trans = s[3:].strip()
-    if not trans:
-        return original, (out or "").strip()
-    ratio = len(fixed) / max(len(original), 1)
-    if (
-        not fixed
-        or not (0.66 <= ratio <= 2.0)
-        or difflib.SequenceMatcher(None, original, fixed).ratio() < 0.5
-    ):
-        fixed = original
-    return fixed, trans
-
-
-class _QwenCaptionMT:
-    """Scheme C MT: local Qwen instruct model (GGUF) via llama.cpp.
-
-    Prompt-driven, unlike Marian/NLLB — so it supports a hotword
-    glossary: every `stt.funasr.hotword` term that literally appears in
-    the source line is injected as a keep-verbatim terminology list, and
-    the rest of the line is translated normally by the same model.
-    Finalized lines can additionally go through `correct_and_translate`
-    (qwen.correct, default on): one combined call that first repairs
-    obvious ASR errors (homophones, broken English words) using recent
-    caption context + the hotwords this line plausibly contains
-    (`_glossary_candidates`), then translates — the same mechanism that
-    makes the offline polish step so much better than raw. Output shape is
-    pinned by a GBNF grammar when llama.cpp supports it (qwen.grammar).
-    """
-
-    def __init__(self, cfg: dict, lc_cfg: dict, hotword: str = "",
-                 phrases: "list[str] | None" = None):
-        qcfg = lc_cfg.get("qwen") or {}
-        try:
-            from llama_cpp import Llama
-        except ImportError as e:
-            raise RuntimeError(
-                "字幕翻译（qwen）需要 llama-cpp-python："
-                "python3 -m pip install llama-cpp-python"
-            ) from e
-        path = (qcfg.get("model_path") or "").strip()
-        model_path = (
-            Path(path).expanduser() if path
-            else _ensure_qwen_gguf(
-                qcfg.get("model_repo", "Qwen/Qwen2.5-1.5B-Instruct-GGUF"),
-                qcfg.get("model_file", "qwen2.5-1.5b-instruct-q4_k_m.gguf"))
-        )
-        if not model_path.exists():
-            raise RuntimeError(f"Qwen GGUF 模型不存在: {model_path}")
-        self._prompt_tpl = _resolve_prompt(cfg, "caption_mt")
-        self._correct = bool(qcfg.get("correct", True))
-        self._glossary_max = max(1, int(qcfg.get("glossary_max", 12)))
-        # Grammar first: it decides which fix prompt we use (strict/zero-shot
-        # when the decoder enforces the format, few-shot when it can't).
-        self._fix_grammar = None
-        if bool(qcfg.get("grammar", True)):
-            try:
-                from llama_cpp import LlamaGrammar
-                with _QuietCapture("CAPTION"):
-                    self._fix_grammar = LlamaGrammar.from_string(
-                        _FIX_MT_GRAMMAR, verbose=False)
-            except Exception as e:
-                # Bounded repetition `{m,n}` needs a recent llama.cpp; on older
-                # builds we lose the structural guarantee and lean on the
-                # few-shot example + `_parse_fix_mt`'s defensive checks instead.
-                self._fix_grammar = None
-                _log("CAPTION", f"GBNF grammar unavailable "
-                                f"({type(e).__name__}: {e}); "
-                                f"using few-shot caption_fix_mt")
-        self._fix_tpl = _resolve_prompt(
-            cfg,
-            "caption_fix_mt_strict" if self._fix_grammar is not None
-            else "caption_fix_mt")
-        threads = int(qcfg.get("threads", 0) or 0)
-        with _QuietCapture("CAPTION"):
-            self._llm = Llama(
-                model_path=str(model_path),
-                n_ctx=int(qcfg.get("n_ctx", 2048)),
-                n_threads=threads if threads > 0 else None,
-                # Full GPU offload by default: on Apple Silicon this moves
-                # inference to Metal (measured 6.8 → 0.04 CPU-seconds per
-                # caption line, 2.4s → 0.54s wall). Falls back to CPU
-                # automatically when no GPU is available.
-                n_gpu_layers=int(qcfg.get("n_gpu_layers", -1)),
-                verbose=False,
-            )
-        # Held for every model call; `_close_caption_llm_backends` takes it
-        # before freeing the model, so exit never closes it mid-decode.
-        self._llm_lock = threading.Lock()
-        self.set_hotword(hotword, phrases)
-        _log("CAPTION", f"qwen MT ready: {model_path.name}")
-
-    def set_hotword(self, hotword: str, phrases: "list[str] | None" = None):
-        # Phrases included: the glossary matches literal substrings, so a
-        # multi-word term works here exactly like a single word.
-        self._hotwords = [t for t in _hotword_term_list(hotword, phrases)
-                          if len(t) >= 2]
-
-    def _glossary_hits(self, text: str) -> "list[str]":
-        """Literal hits only — the translate path must not rewrite words the
-        ASR got right, so near-misses are the fix path's business."""
-        low = text.lower()
-        return [w for w in self._hotwords if w.lower() in low][
-            :self._glossary_max]
-
-    def translate(self, text: str) -> str:
-        to_zh = _caption_is_english(text)
-        hits = self._glossary_hits(text)
-        glossary = (
-            "\n译文中出现以下术语时必须原样保留，不要翻译或改写：" + "、".join(hits)
-            if hits else ""
-        )
-        prompt = (
-            self._prompt_tpl
-            .replace("{src_lang}", "英文" if to_zh else "中文")
-            .replace("{dst_lang}", "中文" if to_zh else "英文")
-            .replace("{glossary}", glossary)
-            .replace("{text}", text)
-        )
-        # Deliberately NOT grammar-constrained: this path also translates
-        # in-flight partials, and GBNF sampling measured +0.30 s (0.42 → 0.72 s
-        # per line on M2 Metal) — enough to trip the partial-translation gate.
-        # There is no structure to enforce either: a single free-form line,
-        # already bounded by max_tokens.
-        with self._llm_lock, _QuietCapture("CAPTION"):
-            out = self._llm.create_chat_completion(
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.0,
-                max_tokens=256,
-            )
-        return (out["choices"][0]["message"]["content"] or "").strip()
-
-    def correct_and_translate(self, text: str,
-                              context: "list[str]") -> "tuple[str, str]":
-        """One combined call: fix obvious ASR errors, then translate.
-        Returns (corrected_source, translation). Falls back to plain
-        translation when qwen.correct is off."""
-        if not self._correct:
-            return text, self.translate(text)
-        to_zh = _caption_is_english(text)
-        hits = _glossary_candidates(text, self._hotwords, self._glossary_max)
-        glossary = (
-            "\n术语表（仅当原文中的词与下列术语发音相近时才修正为术语写法，发音不相近时忽略此表）："
-            + " ".join(hits)
-            if hits else ""
-        )
-        prompt = (
-            self._fix_tpl
-            .replace("{src_lang}", "英文" if to_zh else "中文")
-            .replace("{dst_lang}", "中文" if to_zh else "英文")
-            .replace("{glossary}", glossary)
-            .replace("{context}", "\n".join(context[-3:]) or "（无）")
-            .replace("{text}", text)
-        )
-        with self._llm_lock, _QuietCapture("CAPTION"):
-            out = self._llm.create_chat_completion(
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.0,
-                max_tokens=512,
-                **({"grammar": self._fix_grammar}
-                   if self._fix_grammar is not None else {}),
-            )
-        content = (out["choices"][0]["message"]["content"] or "").strip()
-        return _parse_fix_mt(content, text)
 
 
 def _hymt_strong_term(term: str) -> bool:
@@ -6883,18 +7739,36 @@ def _mt_partial_due(text: str, last: str, since_last: float,
             and _caption_unit_weight(text[common:]) >= min_chars)
 
 
+_CJK_CHAR = re.compile(r"[\u3400-\u9fff]")
+
+
+def _mt_wrong_language(src: str, out: str, to_zh: bool) -> bool:
+    """True when a translation came back in the source language: no Chinese
+    at all for a real English sentence, or Chinese left in an English one."""
+    if not out:
+        return False
+    if to_zh:
+        return (len(re.findall(r"[A-Za-z]+", src)) >= 3
+                and not _CJK_CHAR.search(out))
+    return len(_CJK_CHAR.findall(out)) >= 2
+
+
 class _HYMTCaptionMT:
-    """MT backend: Tencent HY-MT1.5-1.8B (GGUF) via llama.cpp.
+    """MT backend: Tencent Hy-MT3-1.8B (GGUF; HY-MT1.5 also loads) via llama.cpp.
 
     A dedicated translation model rather than a chat model, which is what
     the English-meeting case needs: Qwen 1.5B corrected well but returned
     English as its 翻译 line on 3 of 4 English sources, and opus-mt always
-    produces Chinese but garbles domain vocabulary. Translate-only — there
-    is no `correct_and_translate`, so the MT worker takes the plain path and
-    ASR repair stays with the review pass. Hotwords hit in the line go in
+    produces Chinese but garbles domain vocabulary. Translate-only: ASR
+    repair stays with the refine and review passes. Hotwords hit in the line go in
     through the model card's terminology-intervention block, mapped to
     themselves so `BigQuery` stays `BigQuery`.
     """
+
+    # Set by the engine per call: True / False pins the target to Chinese /
+    # English (a session in a language beyond en / zh, where sniffing "is it
+    # English?" says nothing about direction); None = sniff as before.
+    force_to_zh = None
 
     def __init__(self, cfg: dict, lc_cfg: dict, hotword: str = "",
                  phrases: "list[str] | None" = None):
@@ -6909,9 +7783,9 @@ class _HYMTCaptionMT:
         path = (hcfg.get("model_path") or "").strip()
         model_path = (
             Path(path).expanduser() if path
-            else _ensure_qwen_gguf(
-                hcfg.get("model_repo", "tencent/HY-MT1.5-1.8B-GGUF"),
-                hcfg.get("model_file", "HY-MT1.5-1.8B-Q4_K_M.gguf"),
+            else _ensure_mt_gguf(
+                hcfg.get("model_repo", "tencent/Hy-MT3-1.8B-GGUF"),
+                hcfg.get("model_file", "Hy-MT3-1.8B-Q4_K_M.gguf"),
                 label="hymt")
         )
         if not model_path.exists():
@@ -6943,7 +7817,7 @@ class _HYMTCaptionMT:
     def _glossary(self, text: str) -> str:
         """Terminology block for the hotwords this line really contains.
 
-        Literal hits only, like the qwen translate path: a fuzzy near-miss
+        Literal hits only: a fuzzy near-miss
         would tell a translation model to emit a term the speaker may not
         have said. Two filters on top, both measured on a 5-minute English
         support call replayed against the real 1000-term list:
@@ -6968,7 +7842,8 @@ class _HYMTCaptionMT:
                 + "\n".join(f"{w} 翻译成 {w}" for w in hits) + "\n\n")
 
     def translate(self, text: str, context: "list[str] | None" = None) -> str:
-        to_zh = _caption_is_english(text)
+        to_zh = (self.force_to_zh if self.force_to_zh is not None
+                 else _caption_is_english(text))
         ctx = "\n".join(c for c in (context or []) if c)
         # One pass, so caption text that happens to contain "{text}" can't
         # expand a placeholder of its own — the context is ASR output too.
@@ -6982,6 +7857,24 @@ class _HYMTCaptionMT:
         # wording between the partial and the final translation of the same
         # text. The card's repetition penalty is kept — it is the decode-side
         # guard against loops, the role no_repeat_ngram plays for Marian.
+        out = self._complete(prompt)
+        if _mt_wrong_language(text, out, to_zh):
+            # Seen live: a Chinese line came back reworded in CHINESE
+            # (「那该如何…」 -> 「那么，该如何…」) and sat untranslated in the
+            # English pane. Greedy decoding repeats itself on the same prompt,
+            # so retry with the model card's other (English-instruction)
+            # template and no context; keep whichever is in the right language.
+            alt = ("Translate the following segment into "
+                   f"{'Chinese' if to_zh else 'English'}, without additional "
+                   f"explanation.\n\n{text}")
+            retry = self._complete(alt)
+            _log("CAPTION", f"hymt wrong-language output, retried: "
+                            f"{out[:40]!r} -> {retry[:40]!r}")
+            if retry and not _mt_wrong_language(text, retry, to_zh):
+                out = retry
+        return out
+
+    def _complete(self, prompt: str) -> str:
         with self._llm_lock, _QuietCapture("CAPTION"):
             out = self._llm.create_chat_completion(
                 messages=[{"role": "user", "content": prompt}],
@@ -6990,6 +7883,300 @@ class _HYMTCaptionMT:
                 max_tokens=256,
             )
         return (out["choices"][0]["message"]["content"] or "").strip()
+
+
+# Serializes MT backend construction: the live captions and the Translate
+# view can ask for the same backend at once, and two concurrent loads would
+# put a multi-GB model in memory twice.
+_mt_backend_load_lock = threading.Lock()
+
+
+def _load_mt_backend(cfg: dict, lc: dict):
+    """The MT backend `live_captions.mt_provider` names, cached across callers.
+
+    Shared by LiveCaptionEngine and the Translate view so both use one loaded
+    model. hymt falls back to opus-mt when it cannot load.
+    """
+    with _mt_backend_load_lock:
+        return _load_mt_backend_locked(cfg, lc)
+
+
+def _load_mt_backend_locked(cfg: dict, lc: dict):
+    provider = (lc.get("mt_provider") or "default").strip().lower()
+    # The glossary matches terms as literal substrings, so a phrase works
+    # there as-is; join them back into the space-separated form the
+    # backend expects, quoting nothing — `set_hotword` splits, so phrases
+    # are passed through the dedicated argument instead.
+    _stt = _deep_merge(DEFAULT_CONFIG["stt"], cfg.get("stt", {})).get("funasr", {})
+    hotword = _stt.get("hotword", "")
+    phrases = _stt.get("hotword_phrases") or []
+    if provider in _RETIRED_MT_PROVIDERS:
+        provider = "hymt"
+    if provider in ("hymt", "hy-mt"):
+        backend = _caption_backend_cache.get(("mt", "hymt"))
+        if backend is not None:
+            backend.set_hotword(hotword, phrases)
+            return backend
+        try:
+            backend = _HYMTCaptionMT(cfg, lc, hotword=hotword,
+                                     phrases=phrases)
+            _caption_backend_cache[("mt", "hymt")] = backend
+            return backend
+        except Exception as e:
+            _log("CAPTION",
+                 f"hymt MT unavailable, falling back to opus-mt: "
+                 f"{type(e).__name__}: {e}")
+    key = ("mt", "marian")
+    backend = _caption_backend_cache.get(key)
+    if backend is None:
+        backend = _MarianCaptionMT(lc)
+        _caption_backend_cache[key] = backend
+    return backend
+
+
+# ── Text translation (the Translate view) ────────────────────────────────────
+
+# Targets the Translate view offers: "auto" flips each sentence to the other
+# language; "zh" / "en" translate into that language and leave sentences that
+# are already in it untouched.
+_TEXT_MT_TARGETS = ("auto", "zh", "en")
+# A sentence heavier than this (CJK counts double, see _caption_unit_weight)
+# is cut at clause punctuation first: the caption backends cap a reply at 256
+# tokens, which a run-on paragraph without full stops would overflow.
+_TEXT_MT_MAX_UNIT_WEIGHT = 300
+_TEXT_MT_CLAUSE_SPLIT = re.compile(r"(?<=[，,；;：:])\s*")
+
+
+# A list marker at the start of a line: bullets, "- ", "1. ", "1、", "a) ",
+# "(1)". ASCII markers need a following space so "-5%", "3.5 GB" and "e.g."
+# are text, not markers. Translate keeps the marker out of the model (it
+# drops or mangles it) and the output pane hangs wrapped lines under it.
+_LIST_MARKER_RE = re.compile(
+    r"^\s*(?:[•·●▪◦‣]\s*|[-–—*]\s+|\d{1,3}[.)]\s+|\d{1,3}、\s*"
+    r"|[a-zA-Z][.)]\s+|[（(]\d{1,3}[）)]\s*)")
+_OCR_BULLET_RE = _LIST_MARKER_RE
+
+
+def _text_mt_units(line: str) -> "list[str]":
+    """One line of input → translation units: sentences, then clauses for
+    any sentence too long to translate in one call.
+
+    Unlike `_split_caption_sentences`, short sentences are not merged into
+    the next one: a pasted line can switch language between sentences, and
+    a merged unit would then be translated (or skipped) as a whole.
+    """
+    units: "list[str]" = []
+    sentences = [p.strip() for p in _CAPTION_SENT_SPLIT.split(line or "") if p.strip()]
+    for sent in sentences:
+        if _caption_unit_weight(sent) <= _TEXT_MT_MAX_UNIT_WEIGHT:
+            units.append(sent)
+            continue
+        carry = ""
+        for clause in (c for c in _TEXT_MT_CLAUSE_SPLIT.split(sent) if c):
+            if carry and (_caption_unit_weight(carry) + _caption_unit_weight(clause)
+                          > _TEXT_MT_MAX_UNIT_WEIGHT):
+                units.append(carry)
+                carry = ""
+            carry += clause
+        if carry:
+            units.append(carry)
+    return units
+
+
+def _text_mt_needs_translation(unit: str, target: str) -> bool:
+    if target == "zh":
+        return _caption_is_english(unit)
+    if target == "en":
+        return not _caption_is_english(unit)
+    return True
+
+
+def translate_text(text: str, target: str, translate_fn,
+                   on_progress=None, cancelled=None) -> str:
+    """Translate free text between Chinese and English, line by line.
+
+    `translate_fn(unit) -> str` is a caption MT backend's `translate`, which
+    picks the direction itself from the unit's language. Line breaks, blank
+    lines and each line's leading indentation are kept, so lists and
+    paragraphs come back in the same shape. `on_progress(done, total)` is
+    called after every unit; `cancelled()` returning True stops early and
+    returns what was translated so far.
+    """
+    if target not in _TEXT_MT_TARGETS:
+        raise ValueError(f"unknown translation target: {target!r}")
+    lines = (text or "").splitlines()
+    # (indent + marker, rest) per line; the marker is never translated.
+    heads: "list[str]" = []
+    for i, line in enumerate(lines):
+        m = _LIST_MARKER_RE.match(line)
+        if m and m.end() < len(line.rstrip()):
+            heads.append(m.group(0))
+            lines[i] = line[m.end():]
+        else:
+            heads.append(line[:len(line) - len(line.lstrip())])
+            lines[i] = line.lstrip()
+    plan = [_text_mt_units(line) if line.strip() else [] for line in lines]
+    total = sum(1 for units in plan for u in units
+                if _text_mt_needs_translation(u, target))
+    done = 0
+    out: "list[str]" = []
+    for head, line, units in zip(heads, lines, plan):
+        if cancelled is not None and cancelled():
+            break
+        if not units:
+            out.append("")
+            continue
+        parts: "list[str]" = []
+        for unit in units:
+            if cancelled is not None and cancelled():
+                break
+            if not _text_mt_needs_translation(unit, target):
+                parts.append(unit)
+                continue
+            parts.append((translate_fn(unit) or "").strip() or unit)
+            done += 1
+            if on_progress is not None:
+                on_progress(done, total)
+        out.append(head + _join_caption_texts(parts))
+    return "\n".join(out)
+
+
+# ── Image → text for the Translate view (macOS Vision, on-device) ────────────
+#
+# A pasted screenshot is read with Apple's Vision framework through pyobjc:
+# it runs on this Mac (the Translate view promises text never leaves it, which
+# rules out sending the image to an LLM), needs no model download, and reads
+# mixed Chinese / English. Vision returns one observation per visual LINE, so
+# `_ocr_lines_to_text` stitches lines back into paragraphs — translating a
+# sentence that wrapped at the image's right edge as two halves produced two
+# broken translations.
+
+_OCR_END_PUNCT = tuple("。！？!?.:：;；")
+
+
+def _ocr_image_lines(png: bytes) -> "list[tuple[str, float, float, float, float]]":
+    """Run Vision text recognition on PNG bytes.
+
+    Returns ``(text, x, top, width, height)`` per recognised line in
+    normalised image coordinates with the origin at the TOP-left (Vision's
+    own origin is bottom-left). Raises RuntimeError with an install hint when
+    pyobjc's Vision binding is missing, or off macOS.
+    """
+    if sys.platform != "darwin":
+        raise RuntimeError("图片识别只支持 macOS（使用系统自带的 Vision 文字识别）")
+    try:
+        import objc                                     # noqa: F401
+        import Vision
+        from Foundation import NSData
+    except ImportError as e:
+        raise RuntimeError(
+            "图片识别需要 pyobjc-framework-Vision："
+            "python3 -m pip install pyobjc-framework-Vision") from e
+    with objc.autorelease_pool():
+        data = NSData.dataWithBytes_length_(png, len(png))
+        handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(data, None)
+        req = Vision.VNRecognizeTextRequest.alloc().init()
+        req.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
+        req.setUsesLanguageCorrection_(True)
+        req.setRecognitionLanguages_(["zh-Hans", "en-US"])
+        ok, err = handler.performRequests_error_([req], None)
+        if not ok:
+            raise RuntimeError(f"Vision 识别失败：{err}")
+        lines = []
+        for obs in req.results() or []:
+            cands = obs.topCandidates_(1)
+            if not cands:
+                continue
+            text = str(cands[0].string()).strip()
+            if not text:
+                continue
+            bb = obs.boundingBox()
+            x, y = float(bb.origin.x), float(bb.origin.y)
+            w, h = float(bb.size.width), float(bb.size.height)
+            lines.append((text, x, 1.0 - y - h, w, h))
+    return lines
+
+
+def _ocr_lines_to_text(lines: "list[tuple[str, float, float, float, float]]") -> str:
+    """Visual lines → text with one paragraph per line and a blank line
+    between visually separated blocks.
+
+    A line is joined onto the previous one only when it is a WRAP: the gap
+    between them is small, the previous line reaches close to the right edge
+    of the text block, they start at the same left edge (or the new line
+    hangs under a bullet's text) and the new line is not itself a bullet.
+    Anything else starts a new line, and a gap well above the usual line
+    spacing also gets a blank line, so headings and paragraphs stay apart.
+    """
+    rows = sorted((l for l in lines if l[0].strip()), key=lambda l: (round(l[2], 3), l[1]))
+    if not rows:
+        return ""
+    heights = sorted(l[4] for l in rows)
+    med_h = heights[len(heights) // 2] or 0.01
+    right = max(l[1] + l[3] for l in rows)
+    left = min(l[1] for l in rows)
+    span = max(right - left, 1e-6)
+
+    paras: "list[list]" = []          # [text, x_of_first_line, x_of_text, prev_line]
+    out_blocks: "list[list[str]]" = [[]]
+    for line in rows:
+        text, x, top, w, h = line
+        if not paras:
+            paras.append([text, x, line])
+            out_blocks[-1].append(len(paras) - 1)
+            continue
+        ptext, px0, prev = paras[-1]
+        _t_, prev_x, prev_top, prev_w, prev_h = prev
+        gap = top - (prev_top + prev_h)
+        reaches_edge = (prev_x + prev_w) >= right - 0.12 * span
+        bullet_prev = bool(_OCR_BULLET_RE.match(ptext))
+        same_left = abs(x - px0) <= 0.02 * span or (bullet_prev and x > px0)
+        is_bullet = bool(_OCR_BULLET_RE.match(text))
+        if (gap < 0.6 * med_h and reaches_edge and same_left and not is_bullet):
+            sep = "" if ptext.endswith("-") and text[:1].islower() else None
+            joined = (ptext[:-1] + text) if sep == "" else _join_caption_texts([ptext, text])
+            paras[-1] = [joined, px0, line]
+            continue
+        if gap > 1.1 * med_h:
+            out_blocks.append([])
+        paras.append([text, x, line])
+        out_blocks[-1].append(len(paras) - 1)
+    return "\n\n".join("\n".join(paras[i][0] for i in blk)
+                       for blk in out_blocks if blk)
+
+
+def ocr_image_text(png: bytes) -> str:
+    """Text in a PNG image, paragraphs rebuilt (see `_ocr_lines_to_text`)."""
+    return _ocr_lines_to_text(_ocr_image_lines(png))
+
+
+def _ocr_text_span(doc: str, text: str) -> "tuple[int, int] | None":
+    """Where an image's recognised `text` sits in the source pane, widened
+    to take one adjoining line break with it, as Python string indices — or
+    None when it isn't there exactly once.
+
+    Removing an image in the Translate view also removes the text its OCR
+    inserted, but only while that text is still there verbatim and
+    unambiguous: once the user has edited it, or it appears twice, the edit
+    is theirs and is left alone."""
+    if not text or doc.count(text) != 1:
+        return None
+    start = doc.index(text)
+    end = start + len(text)
+    # Take the paragraph break (up to a blank line) put in front of it — or,
+    # for the first paragraph, the one after it — so removing an image
+    # leaves no gap behind.
+    if start > 0 and doc[start - 1] == "\n":
+        start -= 2 if start > 1 and doc[start - 2] == "\n" else 1
+    elif end < len(doc) and doc[end] == "\n":
+        end += 2 if doc[end + 1:end + 2] == "\n" else 1
+    return start, end
+
+
+def _utf16_len(s: str) -> int:
+    """Length in UTF-16 code units — Qt's text positions — not code points:
+    an emoji in OCR output is one Python character but two Qt positions."""
+    return len(s.encode("utf-16-le")) // 2
 
 
 class LiveCaptionEngine:
@@ -7004,6 +8191,9 @@ class LiveCaptionEngine:
       {"type": "translation", "id": int, "text": str}   # its translation
     """
 
+    # (unit, translation) pairs of the last `_translate_units` call.
+    _mt_last_units = None
+
     def __init__(self, cfg: dict, on_event):
         self.cfg = cfg or {}
         self.on_event = on_event
@@ -7011,6 +8201,7 @@ class LiveCaptionEngine:
             DEFAULT_CONFIG["live_captions"], self.cfg.get("live_captions", {})
         )
         self._buffers: "dict[str, collections.deque]" = {}
+        self._mix_pending: dict = {}   # per-source 16 kHz audio awaiting the slower source
         self._buf_lock = threading.Lock()
         self._dropped_secs = 0.0
         self._drop_log_at = 0.0
@@ -7032,8 +8223,20 @@ class LiveCaptionEngine:
         # Throttle partial caption updates so the line doesn't jitter with
         # every decoder step (user-tunable via live_captions.partial_interval_ms).
         self._partial_min_interval = (
-            max(0, int(self._lc.get("partial_interval_ms", 500))) / 1000.0)
+            max(0, int(self._lc.get("partial_interval_ms", 200))) / 1000.0)
         self._last_partial_emit = 0.0
+        self._partial_shown = ""
+        # English line punctuation (`_caption_punctuate_en`), loaded lazily.
+        self._en_punct_enabled = bool(self._lc.get("en_punct", True))
+        self._en_punct = None
+        self._en_punct_failed = False
+        self._en_punct_loading = False
+        self._en_punct_lock = threading.Lock()
+        # Names seen capitalized mid-sentence (`_caption_untitle_en`).
+        self._en_proper: "set[str]" = set()
+        # The last final was closed by the length cap mid-sentence, so the
+        # line in progress continues it (no capital, see `_finalize_segment`).
+        self._en_cont_line = False    # last partial text actually emitted
         # MT coalescing: segments queue their id; the worker always translates
         # the LATEST text for that id, so a refine that lands before the
         # original translation ran replaces it instead of doubling the work.
@@ -7080,6 +8283,9 @@ class LiveCaptionEngine:
         # Segments whose cluster has not earned a number yet, per cluster.
         # They get tagged retroactively the moment it does.
         self._spk_pending: "dict[int, list[int]]" = {}
+        self._spk_recluster_secs = float(_sid.get("recluster_secs", 180))
+        self._spk_recluster_dist = float(_sid.get("recluster_threshold", 0.3))
+        self._spk_last_recluster = time.time()
         self._spk_queue: "queue.Queue" = queue.Queue()
         self._spk_thread: "threading.Thread | None" = None
         # Periodic batch re-check: every `interval_minutes` the finalized
@@ -7147,9 +8353,6 @@ class LiveCaptionEngine:
         self._review_last_arrival = 0.0
         self._review_depth_warned = False
         self._review_thread: "threading.Thread | None" = None
-        # Rolling discourse context for the qwen correct+translate call:
-        # the last few finalized (corrected) source lines.
-        self._mt_context: "collections.deque" = collections.deque(maxlen=3)
         # Sentence-level translation (live_captions.mt_sentence_split): each
         # finished sentence is translated once and reused — by later partials
         # of the same line and by its final. Keyed by sentence text.
@@ -7163,12 +8366,18 @@ class LiveCaptionEngine:
         self.mt_unit_hits = 0
         # Fast mode re-decodes finalized segments with the offline FunASR
         # stack in the background ("对过去的断句二次校验").
-        # Chinese meetings only: refine re-decodes with paraformer-zh, and in
-        # `language: "en"` the per-line English sniff is not enough — on a
-        # real replay a short Nemotron line that sniffed as non-English
-        # ("Yeah" / "Uh-huh" class) came back from refine as 「需要。」.
-        self._refine_enabled = (bool(self._lc.get("refine", True))
-                                and _caption_language(self._lc) == "zh")
+        # English only with SenseVoice (see `_caption_refine_on`): the funasr
+        # engine is paraformer-zh, and in `language: "en"` the per-line
+        # English sniff was not enough to protect it — a short Nemotron line
+        # that sniffed as non-English ("Yeah" / "Uh-huh" class) came back
+        # from refine as 「需要。」.
+        self._refine_enabled = _caption_refine_on(self._lc)
+        # Tail of the previous line's audio, prepended to an English refine
+        # (`_CAPTION_REFINE_EN_PREROLL_SECS`).
+        self._refine_prev_tail = None
+        # Names seen capitalized mid-sentence this session (`_en_names_in`),
+        # protected from SenseVoice's spelling in later lines.
+        self._refine_en_names: "set[str]" = set()
         # Mid-session language switch requested from the GUI; picked up by the
         # ASR worker between decode steps (see `set_language`).
         self._lang_request: "str | None" = None
@@ -7180,6 +8389,76 @@ class LiveCaptionEngine:
         self._refine_max_backlog = max(
             1, int(self._lc.get("refine_max_backlog", 3)))
         self._refine_dropped = 0
+        # Diagnostics (`_asr_step_stats`, `_busy_note`): which worker is in a
+        # model call right now, and when each queued item was enqueued, so a
+        # slow ASR step or a late caption can be tied to what ran beside it.
+        self._busy: "dict[str, float]" = {}
+        self._enq_t: "dict[tuple, float]" = {}
+        self._asr_steps: "list[float]" = []
+        self._asr_slow = 0
+        self._asr_stats_at = time.time()
+
+    # ── diagnostics ──
+    # getattr: tests build bare engines without __init__.
+    def _busy_note(self) -> str:
+        """`refine=0.4s,spk=0.1s`: workers inside a model call and for how
+        long — the contention a slow step or a late line ran into."""
+        now = time.time()
+        busy = [f"{k}={now - t:.1f}s"
+                for k, t in list(getattr(self, "_busy", {}).items())]
+        return ",".join(busy) or "none"
+
+    def _mark_busy(self, name: str, on: bool) -> None:
+        busy = self.__dict__.setdefault("_busy", {})
+        if on:
+            busy[name] = time.time()
+        else:
+            busy.pop(name, None)
+
+    def _note_enq(self, kind: str, sid) -> None:
+        enq = self.__dict__.setdefault("_enq_t", {})
+        if len(enq) > 512:      # items coalesced or dropped never pop theirs
+            enq.clear()
+        enq[(kind, sid)] = time.time()
+
+    def _queue_wait(self, kind: str, sid) -> str:
+        t = getattr(self, "_enq_t", {}).pop((kind, sid), None)
+        return f"{time.time() - t:.2f}s" if t is not None else "?"
+
+    def _asr_step_stats(self, step_secs: float) -> None:
+        """Per decode step: log a slow one at once (with what else was
+        busy), and a cadence summary every 30 s. A step over the 250 ms pacer
+        is what the user sees as the in-flight line stalling. Never raises:
+        it is bookkeeping inside the ASR loop."""
+        try:
+            d = self.__dict__
+            steps = d.setdefault("_asr_steps", [])
+            steps.append(step_secs)
+            now = time.time()
+            if step_secs >= _CAPTION_ASR_SLOW_STEP_SECS:
+                d["_asr_slow"] = d.get("_asr_slow", 0) + 1
+                _log("CAPTION", f"asr slow step {step_secs * 1000:.0f}ms "
+                                f"{_caption_ms()} "
+                                f"backlog={self.backlog_secs():.2f}s "
+                                f"busy={self._busy_note()}")
+            since = d.setdefault("_asr_stats_at", now)
+            if now - since >= 30.0:
+                xs = sorted(steps)
+                q = lambda f: xs[min(len(xs) - 1, int(len(xs) * f))] * 1000
+                qs = {k: getattr(self, f"_{k}_queue", None)
+                      for k in ("mt", "refine", "spk")}
+                _log("CAPTION",
+                     f"asr stats {now - since:.0f}s: steps={len(xs)} "
+                     f"p50={q(0.5):.0f}ms p95={q(0.95):.0f}ms "
+                     f"max={xs[-1] * 1000:.0f}ms slow={d.get('_asr_slow', 0)} "
+                     f"backlog={self.backlog_secs():.2f}s queues "
+                     + " ".join(f"{k}={v.qsize()}" for k, v in qs.items()
+                                if v is not None))
+                d["_asr_steps"] = []
+                d["_asr_slow"] = 0
+                d["_asr_stats_at"] = now
+        except Exception as e:
+            _log("ERR", f"caption asr stats: {type(e).__name__}: {e}")
 
     # ── event plumbing ──
     def _emit(self, **ev):
@@ -7198,12 +8477,45 @@ class LiveCaptionEngine:
         # Running the same collapse here removes the triples and word repeats
         # outright, and gives the partial translation a clean input as well.
         text = _caption_tidy_zh(text)
+        # Same marks as the final will get, so the partial translation splits
+        # into the same sentences and the final reuses them from the unit
+        # cache. Without this, a replay of a real meeting saw the final's
+        # translation wait p50 2.6 s / p90 7.9 s (vs 1.9 / 2.5 s) — every
+        # punctuated final missed the cache built from unpunctuated partials.
+        en_fixes = (_caption_language(self._lc) in _CAPTION_CORE_LANGUAGES
+                    and _caption_is_english(text))
+        if en_fixes:
+            text = _caption_untitle_en(_EN_LEAD_PUNCT.sub("", text), self._en_proper)
+        if self._en_punct_enabled and self._en_punct is not None and en_fixes:
+            text = _caption_punctuate_en(text, self._en_punct, close=False,
+                                         cap_first=not self._en_cont_line)
         with self._partial_lock:
             self._partial_pending = text
         now = time.time()
         if now - self._last_partial_emit < self._partial_min_interval:
-            return  # pending text still reaches MT; only the UI update waits
+            return  # held back; `_flush_partial` shows it once the gap is up
         self._last_partial_emit = now
+        self._partial_shown = text
+        self._emit(type="partial", text=text)
+
+    def _flush_partial(self) -> None:
+        """Show a partial the throttle held back, once its gap has passed.
+
+        `_emit_partial` only runs when the recognizer produces new text, so
+        without this a hypothesis that arrived inside the throttle window —
+        typically the last words before a pause — stayed off screen until the
+        endpoint fired (1.2 s+ of silence later) or the next word arrived.
+        Called by the ASR thread after every decode step.
+        """
+        with self._partial_lock:
+            text = self._partial_pending
+        if not text or text == self._partial_shown:
+            return
+        now = time.time()
+        if now - self._last_partial_emit < self._partial_min_interval:
+            return
+        self._last_partial_emit = now
+        self._partial_shown = text
         self._emit(type="partial", text=text)
 
     def _queue_translation(self, sid: int, text: str):
@@ -7217,6 +8529,7 @@ class LiveCaptionEngine:
             return
         with self._mt_lock:
             self._mt_texts[sid] = text
+        self._note_enq("mt", sid)
         self._mt_queue.put(sid)
 
     def set_translate_to(self, target: str) -> None:
@@ -7231,7 +8544,10 @@ class LiveCaptionEngine:
             self._emit(type="partial_translation", text="")
 
     def _review_record(self, sid: int, text: str):
-        if not self._review_enabled:
+        # The review prompts are zh / en: other languages are never buffered,
+        # so the pass never runs for them.
+        if (not self._review_enabled
+                or _caption_language(self._lc) not in _CAPTION_CORE_LANGUAGES):
             return
         with self._review_lock:
             for row in self._review_buffer:
@@ -7294,6 +8610,12 @@ class LiveCaptionEngine:
     def _finalize_segment(self, text: str, audio: "np.ndarray | None" = None):
         with self._partial_lock:
             self._partial_pending = ""
+        # Kept even for a line dropped below: lines are cut back to back, so
+        # this is the audio right before the next line's start.
+        prev_tail = self._refine_prev_tail
+        if audio is not None and getattr(audio, "size", 0):
+            keep = int(_CAPTION_REFINE_EN_PREROLL_SECS * _CAPTION_SAMPLE_RATE)
+            self._refine_prev_tail = np.asarray(audio[-keep:], dtype=np.float32)
         text = _caption_tidy_zh(text)
         text = _dedup_caption_boundary(self._last_final_text, text).strip()
         if not text:
@@ -7304,33 +8626,31 @@ class LiveCaptionEngine:
             _log("CAPTION", f"noise segment dropped: {text!r}")
             return
         self._last_final_text = text
+        # English-only repairs (casing, punctuation model) stay out of a
+        # French / German … session, whose lines also "look English".
+        en_fixes = (_caption_language(self._lc) in _CAPTION_CORE_LANGUAGES
+                    and _caption_is_english(text))
+        if en_fixes:
+            text = _caption_untitle_en(_EN_LEAD_PUNCT.sub("", text), self._en_proper)
+            if not text:
+                return
+        if self._en_punct_enabled and en_fixes:
+            # A line cut by the length cap stops mid-sentence: no period.
+            forced = bool(getattr(getattr(self, "asr_backend", None),
+                                  "last_cut_forced", False))
+            # After a soft cut this line continues the previous sentence.
+            text = _caption_punctuate_en(text, self._en_punct_model(),
+                                         close=not forced,
+                                         cap_first=not self._en_cont_line)
+            self._en_cont_line = forced
         self._seg_id += 1
         sid = self._seg_id
         role = self._take_segment_role()
-        self._emit(type="final", id=sid, text=text, role=role)
-        self._review_record(sid, text)
-        self._queue_translation(sid, text)
-        # The refine pass re-decodes with paraformer-zh — a CHINESE model. On
-        # an English line it does not correct, it corrupts: a real session
-        # (2026-08-26 15:15) logged changed=True on 53 of 56 English segments,
-        # 1.7–2.5 s each, and the user saw the pass "do nothing useful". So
-        # English-dominant segments keep the bilingual streaming model's own
-        # text, which is the better source for them.
-        if (
-            self._refine_enabled
-            and audio is not None
-            and getattr(audio, "size", 0) >= int(0.5 * _CAPTION_SAMPLE_RATE)
-            and not _caption_is_english(text)
-        ):
-            if self._refine_queue.qsize() >= self._refine_max_backlog:
-                self._refine_dropped += 1
-                _log("CAPTION",
-                     f"refine skipped seg={sid} (backlog="
-                     f"{self._refine_queue.qsize()} >= "
-                     f"{self._refine_max_backlog}; dropped_total="
-                     f"{self._refine_dropped})")
-            else:
-                self._refine_queue.put((sid, audio, text))
+        # Decided before the final goes out so the pane knows a speaker event
+        # follows (~0.3-0.5 s): grouping holds the line in the current
+        # paragraph meanwhile instead of opening one for "speaker unknown"
+        # and merging it back when the voice print lands (a visible flash).
+        spk_queued = False
         if (
             self._spk_enabled
             and audio is not None
@@ -7343,7 +8663,55 @@ class LiveCaptionEngine:
                      f"{self._spk_queue.qsize()}; dropped_total="
                      f"{self._spk_dropped})")
             else:
-                self._spk_queue.put((sid, audio, role))
+                spk_queued = True
+        self._emit(type="final", id=sid, text=text, role=role,
+                   speaker_pending=spk_queued)
+        # One line per caption line: the text the pane got, how the line was
+        # cut, and the paragraph-rule inputs — enough to replay the pane's
+        # grouping from the log alone (refine / speaker lines follow by seg).
+        dur = (getattr(audio, "size", 0) or 0) / _CAPTION_SAMPLE_RATE
+        _be = getattr(self, "asr_backend", None)
+        cut = ("cap" if getattr(_be, "last_cut_forced", False)
+               else "cap-sent" if getattr(_be, "last_cut_sentence", False)
+               else "endpoint")
+        _log("CAPTION",
+             f"final seg={sid} {_caption_ms()} cut={cut} dur={dur:.1f}s "
+             f"role={role} spk_pending={spk_queued} "
+             f"sent={_caption_sentence_count(text)} "
+             f"ends={_caption_ends_sentence(text)} busy={self._busy_note()} "
+             f"{_review_log_text(text)}")
+        self._review_record(sid, text)
+        self._queue_translation(sid, text)
+        # The refine pass re-decodes with paraformer-zh — a CHINESE model. On
+        # an English line it does not correct, it corrupts: a real session
+        # (2026-08-26 15:15) logged changed=True on 53 of 56 English segments,
+        # 1.7–2.5 s each, and the user saw the pass "do nothing useful". So
+        # English-dominant segments keep the bilingual streaming model's own
+        # text, which is the better source for them.
+        refine_lang = None
+        if (self._refine_enabled and audio is not None
+                and getattr(audio, "size", 0) >= int(0.5 * _CAPTION_SAMPLE_RATE)):
+            session = _caption_language(self._lc)
+            if session == "en" and _caption_is_english(text):
+                refine_lang = "en"
+                if prev_tail is not None and prev_tail.size:
+                    audio = np.concatenate([prev_tail, audio])
+            elif session == "zh" and not _caption_is_english(text):
+                refine_lang = "zh"
+        if refine_lang:
+            if self._refine_queue.qsize() >= self._refine_max_backlog:
+                self._refine_dropped += 1
+                _log("CAPTION",
+                     f"refine skipped seg={sid} (backlog="
+                     f"{self._refine_queue.qsize()} >= "
+                     f"{self._refine_max_backlog}; dropped_total="
+                     f"{self._refine_dropped})")
+            else:
+                self._note_enq("refine", sid)
+                self._refine_queue.put((sid, audio, text, refine_lang))
+        if spk_queued:
+            self._note_enq("spk", sid)
+            self._spk_queue.put((sid, audio, role))
 
     # ── audio input; called on PortAudio callback threads — keep it light ──
     def feed(self, source: str, frames: "np.ndarray", samplerate: int):
@@ -7403,43 +8771,54 @@ class LiveCaptionEngine:
             drained = {s: list(b) for s, b in self._buffers.items()}
             for b in self._buffers.values():
                 b.clear()
-        tracks = []
+        pend = self._mix_pending
         for source, chunks in drained.items():
             if not chunks:
                 continue
             parts = [_caption_resample(c, sr) for c, sr in chunks]
             track = np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32)
-            if track.size:
-                tracks.append(track)
-                # Energy per role, accumulated until the segment finalizes.
-                # Scored RELATIVE to each source's own running peak: a mic at
-                # -30 dBFS and a digital playback stream at -6 dBFS are not
-                # comparable in absolute RMS, and comparing them raw made the
-                # louder channel win nearly every segment (observed: almost
-                # every line tagged 对方). Peak decays slowly so a one-off
-                # loud burst doesn't desensitise a source for the session.
-                rms = float(np.sqrt(np.mean(np.square(track))))
-                peak = max(self._role_peak.get(source, 0.0) * 0.999, rms,
-                           _CAPTION_ROLE_RMS_FLOOR)
-                self._role_peak[source] = peak
-                self._role_energy[source] = (
-                    self._role_energy.get(source, 0.0)
-                    + (rms / peak) * track.size)
-                if peak > _CAPTION_ROLE_RMS_FLOOR:
-                    # Peak over the session, not the current window: a
-                    # built-in mic never reaches the old 0.01 instantaneous
-                    # bar, so `side` came back None for all 208 segments of a
-                    # real meeting and the tag never got its colour.
-                    self._role_seen.add(source)
-        if not tracks:
+            if not track.size:
+                continue
+            rms = float(np.sqrt(np.mean(np.square(track))))
+            peak = max(self._role_peak.get(source, 0.0) * 0.999, rms,
+                       _CAPTION_ROLE_RMS_FLOOR)
+            self._role_peak[source] = peak
+            self._role_energy[source] = (
+                self._role_energy.get(source, 0.0)
+                + (rms / peak) * track.size)
+            if peak > _CAPTION_ROLE_RMS_FLOOR:
+                self._role_seen.add(source)
+            prev = pend.get(source)
+            pend[source] = (track if prev is None or not prev.size
+                            else np.concatenate([prev, track]))
+        # Align the sources before summing. Each device delivers on its own
+        # callback rhythm, so one drain holds e.g. 0.25 s of mic and 0.27 s
+        # of BlackHole. Summing them as-is zero-padded the shorter track at
+        # its END and the next drain carried on after that gap: the mic
+        # speech got a few ms of silence spliced in every 0.25 s — measured
+        # 0.7 s of inserted zeros per 20 s with 480/512-frame callbacks —
+        # which clipped word endings ("depress", "stud", "exhib"). Now only
+        # the span every source has delivered is mixed; the remainder waits
+        # for the next drain. A source that falls more than
+        # `_CAPTION_MIX_MAX_SKEW` behind (stalled or closed device) is not
+        # waited for: its missing span counts as silence.
+        # A source with nothing pending and nothing new is idle (device
+        # closed, or silent between callbacks): mix without it rather than
+        # hold the others back.
+        active = [t for t in pend.values() if t.size]
+        if not active:
             return np.zeros(0, dtype=np.float32)
-        n = max(len(t) for t in tracks)
+        longest = max(len(t) for t in active)
+        n = max(min(len(t) for t in active),
+                longest - int(_CAPTION_MIX_MAX_SKEW * _CAPTION_SAMPLE_RATE))
+        if n <= 0:
+            return np.zeros(0, dtype=np.float32)
         mixed = np.zeros(n, dtype=np.float32)
-        for t in tracks:
-            mixed[: len(t)] += t
+        for source, t in pend.items():
+            mixed[: min(n, len(t))] += t[:n]
+            pend[source] = t[n:]
         return np.clip(mixed, -1.0, 1.0)
 
-    # ── lifecycle ──
     def _on_download_progress(self, name: str, done_mb: int, total_mb: int):
         self._emit(type="download_progress", name=name,
                    done_mb=done_mb, total_mb=total_mb)
@@ -7535,70 +8914,36 @@ class LiveCaptionEngine:
         backend = _caption_backend_cache.get(key)
         if backend is not None:
             backend.reset_session(self._emit_partial, self._finalize_segment)
-            return backend
-        backend = _SherpaCaptionASR(
-            self._lc, self._emit_partial, self._finalize_segment,
-            hotword=self._stt_funasr_cfg().get("hotword", ""),
-            phrases=self._stt_funasr_cfg().get("hotword_phrases") or [])
-        _caption_backend_cache[key] = backend
+        else:
+            backend = _SherpaCaptionASR(
+                self._lc, self._emit_partial, self._finalize_segment,
+                hotword=self._stt_funasr_cfg().get("hotword", ""),
+                phrases=self._stt_funasr_cfg().get("hotword_phrases") or [])
+            _caption_backend_cache[key] = backend
         return backend
 
     def _load_mt_backend(self):
-        provider = (self._lc.get("mt_provider") or "default").strip().lower()
-        # The glossary matches terms as literal substrings, so a phrase works
-        # there as-is; join them back into the space-separated form the
-        # backend expects, quoting nothing — `set_hotword` splits, so phrases
-        # are passed through the dedicated argument instead.
-        _stt = self._stt_funasr_cfg()
-        hotword = _stt.get("hotword", "")
-        phrases = _stt.get("hotword_phrases") or []
-        if provider == "qwen":
-            backend = _caption_backend_cache.get(("mt", "qwen"))
-            if backend is not None:
-                # May have grown since caching — phrases included.
-                backend.set_hotword(hotword, phrases)
-                return backend
+        return _load_mt_backend(self.cfg, self._lc)
+
+    def _en_punct_model(self):
+        """The English punctuation model, or None while it loads. The first
+        call starts the load (a 30 MB download the first time) on its own
+        thread, so a finalized line never waits for it."""
+        if self._en_punct is not None or self._en_punct_failed:
+            return self._en_punct
+        with self._en_punct_lock:
+            if self._en_punct_loading:
+                return None
+            self._en_punct_loading = True
+
+        def load():
             try:
-                backend = _QwenCaptionMT(self.cfg, self._lc, hotword=hotword,
-                                         phrases=phrases)
-                _caption_backend_cache[("mt", "qwen")] = backend
-                return backend
+                self._en_punct = _load_en_punct()
             except Exception as e:
-                _log("CAPTION",
-                     f"qwen MT unavailable, falling back to opus-mt: "
-                     f"{type(e).__name__}: {e}")
-        if provider in ("hymt", "hy-mt"):
-            backend = _caption_backend_cache.get(("mt", "hymt"))
-            if backend is not None:
-                backend.set_hotword(hotword, phrases)
-                return backend
-            try:
-                backend = _HYMTCaptionMT(self.cfg, self._lc, hotword=hotword,
-                                         phrases=phrases)
-                _caption_backend_cache[("mt", "hymt")] = backend
-                return backend
-            except Exception as e:
-                _log("CAPTION",
-                     f"hymt MT unavailable, falling back to opus-mt: "
-                     f"{type(e).__name__}: {e}")
-        # marian / nllb pin the MT model independently of the ASR mode. That
-        # combination matters: fast mode's bilingual streaming ASR is the
-        # better English recognizer, but on domain terminology the two MT
-        # models trade wins — measured on real meeting lines, NLLB kept `PoC`
-        # and `包裹` where opus-mt produced 「钻石交易市场」and 「土地」, while
-        # opus-mt kept `RFP` where NLLB dropped a letter. NLLB also costs
-        # 760–1200 ms per line against opus-mt's 120–150 ms. No default is
-        # right for everyone, hence the knob.
-        want = "nllb" if provider == "nllb" else "marian"
-        key = ("mt", want)
-        backend = _caption_backend_cache.get(key)
-        if backend is None:
-            backend = (
-                _MarianCaptionMT(self._lc) if want == "marian"
-                else _NLLBCaptionMT(self._lc)
-            )
-            _caption_backend_cache[key] = backend
-        return backend
+                self._en_punct_failed = True
+                _log("CAPTION", f"en punct load: {type(e).__name__}: {e}")
+        threading.Thread(target=load, name="caption-punct", daemon=True).start()
+        return None
 
     # ── workers ──
     def _announce_downloads(self) -> None:
@@ -7624,6 +8969,8 @@ class LiveCaptionEngine:
             self._running = False
             return
         self.asr_backend = backend   # read by `captions` for decode stats
+        if self._en_punct_enabled and _caption_language(self._lc) == "en":
+            self._en_punct_model()   # start loading before the first line
         self._emit(type="status", state="ready")
         try:
             while self._running:
@@ -7631,11 +8978,14 @@ class LiveCaptionEngine:
                 lang, self._lang_request = self._lang_request, None
                 if lang:
                     backend = self._switch_asr_language(backend, lang)
+                t_step = time.perf_counter()
                 chunk = self._drain_mixed()
                 try:
                     backend.accept(chunk)
                 except Exception as e:
                     _log("ERR", f"caption asr step: {type(e).__name__}: {e}")
+                self._flush_partial()
+                self._asr_step_stats(time.perf_counter() - t_step)
         finally:
             try:
                 backend.flush()
@@ -7643,7 +8993,7 @@ class LiveCaptionEngine:
                 _log("CAPTION", f"asr flush: {type(e).__name__}: {e}")
 
     def set_language(self, lang: str) -> None:
-        """Switch the streaming recognizer mid-session ("en" / "zh").
+        """Switch the streaming recognizer mid-session (any `_CAPTION_LANGUAGES`).
 
         Only records the request: the ASR thread owns the recognizer and
         performs the swap between decode steps, so no lock is held around a
@@ -7676,9 +9026,9 @@ class LiveCaptionEngine:
             self._emit(type="error", message=str(e))
             return backend
         self.asr_backend = new
-        # Refine re-decodes with a Chinese model: on for zh, off for en (the
-        # reason it is session-level, not per-line, is in __init__).
-        self._refine_enabled = (bool(self._lc.get("refine", True)) and lang == "zh")
+        # Session-level, not per-line: the reason is in __init__.
+        self._refine_enabled = _caption_refine_on(self._lc)
+        self._refine_prev_tail = None
         if self._refine_enabled and not (
                 self._refine_thread and self._refine_thread.is_alive()):
             self._refine_thread = threading.Thread(
@@ -7706,7 +9056,7 @@ class LiveCaptionEngine:
 
         # Preload so the first finalized line doesn't pay model-load latency —
         # unless this session doesn't translate, which then never loads the
-        # ~1.1 GB model at all. A later switch to a target loads it lazily.
+        # ~1.35 GB model at all. A later switch to a target loads it lazily.
         if _caption_mt_active(self._lc):
             _ensure_backend()
         last_partial = ""
@@ -7724,10 +9074,8 @@ class LiveCaptionEngine:
                 # partial so English shows up before the line finalizes.
                 # Paused for a while after a slow PARTIAL call
                 # (`_mt_partial_cooldown`): a partial in flight delays the next
-                # finalized line by its own duration, so that — not the fix
-                # path's cost — is the right thing to gate on. Gating on the
-                # shared last-call time would let the grammar-constrained fix
-                # call (~1.8 s) disable partial translation outright.
+                # finalized line by its own duration, so that — not the cost
+                # of finals — is the right thing to gate on.
                 if (not partial_on or not self._running
                         or not _caption_mt_active(self._lc)):
                     continue
@@ -7744,6 +9092,7 @@ class LiveCaptionEngine:
                                             min_interval, min_chars)):
                     last_partial = text
                     last_partial_at = time.time()
+                    self._mark_busy("mt-partial", True)
                     try:
                         t0 = time.time()
                         out = self._translate_units(backend, text)
@@ -7754,6 +9103,8 @@ class LiveCaptionEngine:
                     except Exception as e:
                         _log("ERR", f"caption partial translate: "
                                     f"{type(e).__name__}: {e}")
+                    finally:
+                        self._mark_busy("mt-partial", False)
                 continue
             if item is None:
                 break
@@ -7768,35 +9119,27 @@ class LiveCaptionEngine:
                 continue
             if not _ensure_backend():
                 continue
+            wait = self._queue_wait("mt", item)
+            self._mark_busy("mt", True)
             try:
                 t0 = time.time()
-                fix = getattr(backend, "correct_and_translate", None)
-                if fix is not None:
-                    # Combined ASR-correction + translation (qwen backend).
-                    # The corrected line replaces the caption via the same
-                    # `refined` event the FunASR refine pass uses; if that
-                    # pass later re-queues this id with new text, the
-                    # coalescing above simply corrects it again.
-                    fixed, out = fix(text, list(self._mt_context))
-                    corrected = bool(fixed) and fixed != text
-                    if corrected:
-                        self._emit(type="refined", id=item, text=fixed)
-                    self._mt_context.append(fixed or text)
-                else:
-                    corrected = False
-                    out = self._translate_units(backend, text, final=True)
+                self._mt_last_units = None
+                out = self._translate_units(backend, text, final=True)
                 self._mt_last_secs = time.time() - t0
                 self.mt_final_secs += self._mt_last_secs
                 self.mt_final_count += 1
                 self._mt_done[item] = text
                 out = _collapse_mt_repeats(out)
-                self._emit(type="translation", id=item, text=out)
+                self._emit(type="translation", id=item, text=out,
+                           units=self._mt_last_units)
                 self._review_record_translation(item, out)
                 _log("CAPTION",
-                     f"mt seg={item} took={self._mt_last_secs:.2f}s "
-                     f"corrected={corrected} out_chars={len(out or '')}")
+                     f"mt seg={item} wait={wait} took={self._mt_last_secs:.2f}s "
+                     f"out_chars={len(out or '')}")
             except Exception as e:
                 _log("ERR", f"caption translate: {type(e).__name__}: {e}")
+            finally:
+                self._mark_busy("mt", False)
 
     def _translate_units(self, backend, text: str, final: bool = False) -> str:
         """Translate `text`, sentence by sentence when splitting is on.
@@ -7810,6 +9153,10 @@ class LiveCaptionEngine:
         sentences — earlier units of this line, then earlier lines.
         """
         n_ctx = int(getattr(backend, "context_lines", 0) or 0)
+        if hasattr(backend, "force_to_zh"):
+            backend.force_to_zh = (
+                None if _caption_language(self._lc) in _CAPTION_CORE_LANGUAGES
+                else _caption_translate_to(self._lc) == "zh")
         units = _split_caption_sentences(text) if self._mt_split else [text]
         if not units:
             return ""
@@ -7836,6 +9183,9 @@ class LiveCaptionEngine:
             outs.append(out)
         if final:
             self._mt_prev_units.extend(units)
+        # Sentence-level pairs for the pane, which may break a paragraph
+        # inside a line and must split the translation at the same place.
+        self._mt_last_units = [[u, o] for u, o in zip(units, outs)]
         return _join_caption_texts(outs)
 
     def _next_review_window(self) -> "list[dict]":
@@ -7984,6 +9334,28 @@ class LiveCaptionEngine:
     def _load_speaker_backend(self):
         return _CaptionSpeakerId(self._spk_model_id)
 
+    def _maybe_recluster_speakers(self):
+        """Every `speaker_id.recluster_secs`, redo the speaker partition over
+        the whole session and relabel the lines whose speaker changed. Runs
+        on the speaker thread, so it never delays recognition."""
+        every = self._spk_recluster_secs
+        now = time.time()
+        if every <= 0 or now - self._spk_last_recluster < every:
+            return
+        self._spk_last_recluster = now
+        t0 = time.time()
+        try:
+            changed, pending = self._spk_clusterer.recluster(self._spk_recluster_dist)
+        except Exception as e:
+            _log("ERR", f"caption speaker recluster: {type(e).__name__}: {e}")
+            return
+        self._spk_pending = pending
+        for sid, (num, side) in changed.items():
+            self._emit(type="speaker", id=sid, speaker=num, side=side)
+        _log("CAPTION", f"speaker recluster: relabelled={len(changed)} "
+                        f"speakers={self._spk_clusterer.numbered_count()} "
+                        f"took={time.time() - t0:.2f}s")
+
     def _speaker_worker(self):
         """Voice-print identification for finalized segments.
 
@@ -8007,13 +9379,20 @@ class LiveCaptionEngine:
             if not backend:
                 continue
             sid, audio, role = item
+            wait = self._queue_wait("spk", sid)
+            self._mark_busy("spk", True)
             try:
                 t0 = time.time()
                 emb = backend.embed(audio)
                 if emb is None or emb.size == 0:
+                    # The line keeps speaker_pending forever: say so, it
+                    # decides how the pane groups every line after it.
+                    _log("CAPTION", f"speaker seg={sid} no embedding "
+                                    f"(audio={getattr(audio, 'size', 0) / _CAPTION_SAMPLE_RATE:.1f}s)")
                     continue
-                idx = self._spk_clusterer.assign(emb, role)
+                idx = self._spk_clusterer.assign(emb, role, sid)
                 if idx < 0:
+                    _log("CAPTION", f"speaker seg={sid} unassigned (idx={idx})")
                     continue
                 took = time.time() - t0
                 num = self._spk_clusterer.display_number(idx)
@@ -8027,7 +9406,7 @@ class LiveCaptionEngine:
                          f"speaker seg={sid} cluster={idx} n=pending "
                          f"(seen={self._spk_clusterer.segment_count(idx)}/"
                          f"{self._spk_clusterer.min_segments}) role={role} "
-                         f"took={took:.2f}s")
+                         f"wait={wait} took={took:.2f}s")
                     continue
                 side = self._spk_clusterer.majority_side(idx)
                 held = self._spk_pending.pop(idx, [])
@@ -8036,12 +9415,24 @@ class LiveCaptionEngine:
                 self._emit(type="speaker", id=sid, speaker=num, side=side)
                 _log("CAPTION",
                      f"speaker seg={sid} cluster={idx} n={num} side={side} "
-                     f"role={role} took={took:.2f}s"
+                     f"role={role} wait={wait} took={took:.2f}s"
                      + (f" backfilled={held}" if held else ""))
+                self._maybe_recluster_speakers()
             except Exception as e:
                 _log("ERR", f"caption speaker id: {type(e).__name__}: {e}")
+            finally:
+                self._mark_busy("spk", False)
 
-    def _load_refine_backend(self):
+    def _load_refine_backend(self, lang: str = "zh"):
+        if lang == "en" or _caption_refine_engine(self._lc) == "sensevoice":
+            sv_lang = "en" if lang == "en" else "auto"
+            key = ("refine-sensevoice", sv_lang)
+            backend = _caption_backend_cache.get(key)
+            if backend is None:
+                backend = _SenseVoiceRefine(
+                    self._lc.get("sensevoice_threads", 2), language=sv_lang)
+                _caption_backend_cache[key] = backend
+            return backend
         stt = self._stt_funasr_cfg()
         key = (
             stt.get("model", "paraformer-zh"),
@@ -8056,21 +9447,60 @@ class LiveCaptionEngine:
         """Fast-mode second pass: re-decode finalized segment audio with the
         offline FunASR stack (same cached models as the batch pipeline) and
         replace the caption line + its translation when the text improves."""
-        model = None
+        # Per language: a mid-session switch needs the other backend, and a
+        # load failure only turns refinement off for that language.
+        models: dict = {}
         while True:
             item = self._refine_queue.get()
             if item is None:
                 break
-            if model is None:
+            sid, audio, before = item[:3]
+            lang = item[3] if len(item) > 3 else "zh"
+            wait = self._queue_wait("refine", sid)
+            if lang not in models:
                 try:
-                    model = self._load_refine_backend()
+                    models[lang] = self._load_refine_backend(lang)
                 except Exception as e:
                     _log("ERR", f"caption refine load: {type(e).__name__}: {e}")
-                    model = False  # sentinel: refinement off for this session
+                    models[lang] = False  # sentinel: off for this session
+            model = models[lang]
             if not model:
                 continue
-            sid, audio, before = item
+            self._mark_busy("refine", True)
             try:
+                if lang == "en":
+                    t0 = time.time()
+                    heard = model.transcribe(audio)
+                    self._refine_en_names |= _en_names_in(before)
+                    proper = set(self._en_proper) | self._refine_en_names
+                    for t in getattr(getattr(self, "asr_backend", None),
+                                     "_hotwords", None) or ():
+                        proper.update(t.lower().split())
+                    text = _merge_en_refine(before, heard, proper)
+                    changed = text != before
+                    _log("CAPTION",
+                         f"refine seg={sid} engine=sensevoice-en "
+                         f"wait={wait} took={time.time() - t0:.2f}s "
+                         f"changed={changed}"
+                         + (f" 「{before}」 → 「{text}」" if changed else ""))
+                    if changed:
+                        self._emit(type="refined", id=sid, text=text)
+                        self._review_record(sid, text)
+                        self._queue_translation(sid, text)
+                    continue
+                if isinstance(model, _SenseVoiceRefine):
+                    t0 = time.time()
+                    text = _caption_tidy_zh(model.transcribe(audio))
+                    _log("CAPTION",
+                         f"refine seg={sid} engine=sensevoice "
+                         f"wait={wait} took={time.time() - t0:.2f}s "
+                         f"chars={len(before)}→{len(text)} "
+                         f"changed={bool(text) and text != before}")
+                    if text:
+                        self._emit(type="refined", id=sid, text=text)
+                        self._review_record(sid, text)
+                        self._queue_translation(sid, text)
+                    continue
                 _s = self._stt_funasr_cfg()
                 # Same model and same parameter as the offline transcribe
                 # path, so the same filter applies.
@@ -8087,7 +9517,7 @@ class LiveCaptionEngine:
                 # `changed=False` runs are pure cost, so a session's ratio tells
                 # you whether refine is worth its ~1.2 s and RAM.
                 _log("CAPTION",
-                     f"refine seg={sid} took={time.time() - t0:.2f}s "
+                     f"refine seg={sid} wait={wait} took={time.time() - t0:.2f}s "
                      f"chars={len(before)}→{len(text)} "
                      f"changed={bool(text) and text != before}")
                 if text:
@@ -8098,12 +9528,576 @@ class LiveCaptionEngine:
                     self._queue_translation(sid, text)
             except Exception as e:
                 _log("ERR", f"caption refine: {type(e).__name__}: {e}")
+            finally:
+                self._mark_busy("refine", False)
+
+
+# ── 声纹（cam++，sherpa-onnx 版）：录音后说话人区分 + 实时字幕说话人识别 ───────
+# 同一个 3D-Speaker cam++ 中文 16k 模型的 ONNX 导出，约 28 MB，不依赖
+# torch / FunASR。2026-12 实测与 FunASR 版对同一段音频的声纹余弦 0.87–0.95，
+# 句间相似度相关 0.945、均值 0.337 vs 0.342，所以实时字幕沿用原阈值。
+_SPK_ONNX_NAME = "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+_SPK_ONNX_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/"
+                 "speaker-recongition-models/" + _SPK_ONNX_NAME)
+_SPK_ONNX_MB = 28
+
+
+def _spk_onnx_path() -> Path:
+    return CONFIG_DIR / "models" / "speaker" / _SPK_ONNX_NAME
+
+
+def _ensure_spk_onnx() -> Path:
+    p = _spk_onnx_path()
+    if p.exists():
+        return p
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".part")
+    _log("STT", f"downloading {_SPK_ONNX_NAME}")
+    try:
+        _caption_download(_SPK_ONNX_URL, tmp)
+        os.replace(tmp, p)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return p
+
+
+class _VoicePrint:
+    """192-dim cam++ voice print for a 16 kHz mono float32 clip (unit norm)."""
+
+    def __init__(self, threads: int = 1):
+        import sherpa_onnx
+        cfg = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+            model=str(_ensure_spk_onnx()), num_threads=max(1, int(threads)))
+        with _QuietCapture("STT"):
+            self._ext = sherpa_onnx.SpeakerEmbeddingExtractor(cfg)
+
+    def embed(self, audio: "np.ndarray") -> "np.ndarray | None":
+        a = np.asarray(audio, dtype=np.float32).reshape(-1)
+        if a.size < 1600:            # < 0.1 s: nothing to fingerprint
+            return None
+        st = self._ext.create_stream()
+        st.accept_waveform(16000, a)
+        st.input_finished()
+        v = np.asarray(self._ext.compute(st), dtype=np.float32)
+        n = float(np.linalg.norm(v))
+        return v / n if n > 0 else None
+
+
+def _diarize_lines(items: "list[dict]", distance: float, max_speakers: int,
+                   min_lines: int = 3, min_secs: float = 20.0) -> "list[int | None]":
+    """Speaker number (1-based, by first appearance) for each transcript item.
+
+    `items`: dicts with "emb" (unit vector or None — too short to print) and
+    "dur" seconds. A cluster with fewer than `min_lines` lines or `min_secs`
+    of speech is a cough, a one-word interjection or a voice-print outlier:
+    it is folded into the nearest real speaker, as are the short lines.
+
+    `max_speakers` caps the REAL clusters: when more than that survive the
+    cut, the cut is raised until they fit. Capping the raw cluster count
+    instead would be wrong — a real meeting has dozens of one-line outliers,
+    so a raw cap silently overrode the threshold (2026-12: a 46-minute call
+    gave the same 6 speakers at every threshold from 0.25 to 0.5).
+    """
+    idx = [i for i, it in enumerate(items) if it.get("emb") is not None]
+    if not idx:
+        return [None] * len(items)
+    emb = np.stack([items[i]["emb"] for i in idx])
+    dur = np.array([float(items[i].get("dur") or 0) for i in idx])
+    if len(idx) == 1:
+        lab = np.ones(1, dtype=int)
+        big = [1]
+    else:
+        from scipy.cluster.hierarchy import fcluster, linkage
+        z = linkage(emb, method="average", metric="cosine")
+        cut = float(distance)
+        while True:
+            lab = fcluster(z, t=cut, criterion="distance")
+            big = [int(l) for l in np.unique(lab)
+                   if (lab == l).sum() >= min_lines and dur[lab == l].sum() >= min_secs]
+            if max_speakers <= 0 or len(big) <= max_speakers or cut >= 2.0:
+                break
+            cut += 0.02
+    if not big:                       # nothing qualifies: one speaker
+        big = [int(max(np.unique(lab), key=lambda l: dur[lab == l].sum()))]
+    cent = []
+    for l in big:
+        c = emb[lab == l].mean(axis=0)
+        cent.append(c / (np.linalg.norm(c) or 1.0))
+    cent = np.stack(cent)
+    by_item: dict = {}
+    for k, i in enumerate(idx):
+        l = int(lab[k])
+        by_item[i] = l if l in big else big[int(np.argmax(cent @ emb[k]))]
+    # Lines without a print take the previous line's speaker: they are short
+    # back-channel ("对。", "Yeah.") far more often than a new voice.
+    out: "list[int | None]" = []
+    order: dict = {}
+    prev = None
+    for i in range(len(items)):
+        l = by_item.get(i, prev)
+        prev = l
+        if l is None:
+            out.append(None)
+            continue
+        if l not in order:
+            order[l] = len(order) + 1
+        out.append(order[l])
+    return out
+
+
+def _meeting_speaker_cap(audio_path: Path, default: int) -> int:
+    """Upper bound on speakers: calendar attendees (rooms removed) + 1 for an
+    uninvited guest; `default` when the recording has no calendar link."""
+    try:
+        people = _calendar_people((_read_meeting_meta(audio_path) or {}).get("calendar") or {})
+    except Exception as e:
+        _log("WARN", f"speaker cap from calendar: {type(e).__name__}: {e}")
+        people = []
+    return max(2, len(people) + 1) if people else int(default)
+
+
+def _join_sentences(parts: "list[str]") -> str:
+    out = ""
+    for p in parts:
+        p = p.strip()
+        if not p:
+            continue
+        if out and (out[-1].isascii() and out[-1].isalnum() or
+                    out[-1] in ".,?!;:" or p[0].isascii() and p[0].isalnum()):
+            out += " "
+        out += p
+    return out
+
+
+# ── 本地 SenseVoice 离线转写（GPU：MLX；CPU：sherpa-onnx）──────────────────────
+# 2026-12 实测（M2 16 GB，见 ~/Documents/meetingscribe/stt-compare-20261213.html）：
+# 58 分钟会议 SenseVoice GPU 版用时 70 秒、CPU 时间 38 秒、内存峰值 2.3 GB；
+# FunASR 是 4.5 分钟、12.4 分钟、5.3 GB。Claude 校对后的字错误率 1.2%，
+# FunASR 约 6.1%；两场真实会议的纪要要点都不比 FunASR 少。
+# 所以 transcribe_provider="auto"：Apple 芯片且装了 mlx → sensevoice_mlx，
+# 否则 sensevoice（CPU，就是实时字幕二次识别用的那份 int8 模型）。
+# 两条路共用一套 Silero VAD 切句（≤20 秒一句），输出和 FunASR 一样的
+# "[12.3s] 文本" 行。SenseVoice 不支持热词。「区分说话人」（stt.funasr.spk_model
+# 非空）时逐句提 cam++ 声纹、整场聚类，行变成 "[12.3s] [说话人N] 文本"。
+_LOCAL_STT = ("sensevoice_mlx", "sensevoice")
+_SV_MLX_REPO = "mlx-community/SenseVoiceSmall"
+_SV_MLX_MB = 900
+_SILERO_VAD_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/"
+                   "asr-models/silero_vad.onnx")
+
+
+def _sv_mlx_dir() -> Path:
+    return CONFIG_DIR / "models" / "asr-models" / "SenseVoiceSmall"
+
+
+def _sv_mlx_ready() -> bool:
+    d = _sv_mlx_dir()
+    return (d / "config.json").exists() and (d / "model.safetensors").exists()
+
+
+def _silero_vad_path() -> Path:
+    return CONFIG_DIR / "models" / "silero-vad" / "silero_vad.onnx"
+
+
+def _ensure_silero_vad() -> Path:
+    p = _silero_vad_path()
+    if p.exists():
+        return p
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".part")
+    _log("STT", "downloading silero_vad.onnx")
+    try:
+        _caption_download(_SILERO_VAD_URL, tmp)
+        os.replace(tmp, p)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return p
+
+
+def _ensure_sv_mlx() -> Path:
+    d = _sv_mlx_dir()
+    if _sv_mlx_ready():
+        return d
+    from huggingface_hub import snapshot_download
+    _log("STT", f"downloading {_SV_MLX_REPO} -> {d}")
+    d.mkdir(parents=True, exist_ok=True)
+    with _QuietCapture("STT"):
+        snapshot_download(repo_id=_SV_MLX_REPO, local_dir=str(d))
+    if not _sv_mlx_ready():
+        raise RuntimeError(f"{_SV_MLX_REPO} 下载不完整：{d}")
+    return d
+
+
+def _mlx_available() -> bool:
+    """Apple silicon with mlx + mlx_audio importable. Checked without
+    importing them: importing mlx initialises Metal."""
+    import importlib.util
+    import platform
+    if sys.platform != "darwin" or platform.machine() != "arm64":
+        return False
+    try:
+        return all(importlib.util.find_spec(m) is not None
+                   for m in ("mlx", "mlx_audio"))
+    except (ImportError, ValueError):
+        return False
+
+
+def _resolve_transcribe_provider(provider: "str | None", cfg: dict) -> str:
+    """'auto' (or empty) → the local engine for this Mac; anything else as is.
+    Speaker labels no longer need FunASR: the SenseVoice path clusters cam++
+    voice prints itself (`_diarize_lines`)."""
+    p = (provider or "auto").strip().lower()
+    if p != "auto":
+        return p
+    return "sensevoice_mlx" if _mlx_available() else "sensevoice"
+
+
+def _diarize_on(cfg: dict) -> bool:
+    """The 「区分说话人」 switch. It keeps its historical config path
+    (stt.funasr.spk_model = "cam++" / "") so existing configs carry over."""
+    f = _deep_merge(DEFAULT_CONFIG["stt"], cfg.get("stt", {})).get("funasr", {})
+    return bool((f.get("spk_model") or "").strip())
+
+
+def _sv_mlx_decoder(pcfg: dict):
+    import mlx.core as mx
+    # 不限制缓存时 MLX 会把释放的显存全攒着：20 分钟会议峰值 10.55 GB，
+    # 限 256 MB 后 1.95 GB，速度不变。
+    mb = int(pcfg.get("mlx_cache_mb", 256))
+    if mb > 0:
+        mx.set_cache_limit(mb * 1024 * 1024)
+    d = _ensure_sv_mlx()
+    from mlx_audio.stt.utils import load as load_stt
+    with _QuietCapture("STT"):
+        model = load_stt(str(d))
+    lang = str(pcfg.get("language") or "auto")
+
+    def decode(seg: "np.ndarray") -> str:
+        r = model.generate(seg, language=lang, use_itn=True)
+        return (getattr(r, "text", "") or "").strip()
+    return decode, mx.clear_cache
+
+
+def _sv_cpu_decoder(pcfg: dict):
+    import sherpa_onnx
+    d = _ensure_sensevoice()
+    threads = int(pcfg.get("threads", 0)) or max(2, min(4, (os.cpu_count() or 4) // 2))
+    with _QuietCapture("STT"):
+        rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+            model=str(d / "model.int8.onnx"), tokens=str(d / "tokens.txt"),
+            num_threads=threads, use_itn=True,
+            language=str(pcfg.get("language") or "auto"))
+
+    def decode(seg: "np.ndarray") -> str:
+        st = rec.create_stream()
+        st.accept_waveform(16000, seg)
+        rec.decode_stream(st)
+        return (st.result.text or "").strip()
+    return decode, None
+
+
+def _resample_16k(x: "np.ndarray", sr: int) -> "np.ndarray":
+    """Anti-aliased polyphase resample to 16 kHz. Linear interpolation (what
+    the caption feed uses) folds 8–24 kHz into the band: harmless for ASR,
+    but it moved cam++ voice prints (cos 0.981 vs ffmpeg's 1.000 on the same
+    clip), enough to merge two speakers of the 46-minute test meeting."""
+    if sr == 16000 or x.size == 0:
+        return np.asarray(x, dtype=np.float32)
+    try:
+        from math import gcd
+        from scipy.signal import resample_poly
+    except ImportError:
+        return _caption_resample(x, sr, 16000)
+    g = gcd(int(sr), 16000)
+    return resample_poly(x, 16000 // g, int(sr) // g).astype(np.float32)
+
+
+def _wav_blocks_16k(audio_path: Path, block_secs: float = 30.0):
+    """Yield the recording as 16 kHz mono float32 blocks, never holding the
+    whole file: a 46-minute 48 kHz stereo recording is 530 MB as int16."""
+    with wave.open(str(audio_path), "rb") as wf:
+        sr, nch, sw = wf.getframerate(), wf.getnchannels(), wf.getsampwidth()
+        if sw not in (2, 4):
+            raise ValueError(f"不支持的采样位宽：{sw * 8} bit")
+        dtype, scale = (np.int16, 32768.0) if sw == 2 else (np.int32, 2147483648.0)
+        step = max(1, int(sr * block_secs))
+        while True:
+            raw = wf.readframes(step)
+            if not raw:
+                break
+            x = np.frombuffer(raw, dtype=dtype).astype(np.float32) / scale
+            if nch > 1:
+                x = x[: x.size // nch * nch].reshape(-1, nch).mean(axis=1)
+            yield _resample_16k(x, sr)
+
+
+def _prefetched(iterable, depth: int = 2):
+    """Iterate `iterable` with up to `depth` items produced ahead on a
+    background thread. Exceptions from the producer re-raise in the consumer;
+    closing the consumer early (an exception, a cancel) stops the producer."""
+    q: "queue.Queue" = queue.Queue(maxsize=max(1, depth))
+    stop = threading.Event()
+
+    def put(item) -> bool:
+        while not stop.is_set():
+            try:
+                q.put(item, timeout=0.2)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def pump():
+        it = iter(iterable)
+        try:
+            for x in it:
+                if not put(("v", x)):
+                    break
+            else:
+                put(("end", None))
+        except BaseException as e:            # re-raised on the consumer side
+            put(("err", e))
+        finally:
+            close = getattr(it, "close", None)
+            if close:
+                close()
+
+    threading.Thread(target=pump, name="prefetch", daemon=True).start()
+    try:
+        while True:
+            kind, x = q.get()
+            if kind == "end":
+                return
+            if kind == "err":
+                raise x
+            yield x
+    finally:
+        stop.set()
+
+
+# Voice prints waiting on the embedding thread before the decode loop pauses
+# for them: each holds ≤ diarize_segment_secs of 16 kHz audio (≤ 640 KB).
+_VOICEPRINT_MAX_PENDING = 64
+
+
+def _transcribe_sensevoice(audio_path: Path, engine: str, pcfg: dict,
+                           on_progress=None, on_chunk_done=None,
+                           diarize: bool = False) -> str:
+    import sherpa_onnx
+
+    missing = _models_missing_for_local_stt(engine, diarize)
+    if missing:
+        _log("STT", f"models to download: {missing}")
+        print(_model_download_notice(missing, "transcribe"), flush=True)
+    vad_path = _ensure_silero_vad()
+
+    decode = release = None
+    label = "SenseVoice（CPU）"
+    if engine == "sensevoice_mlx":
+        try:
+            decode, release = _sv_mlx_decoder(pcfg)
+            label = "SenseVoice（GPU）"
+        except Exception as e:
+            _log("WARN", f"sensevoice_mlx unavailable, falling back to CPU: "
+                         f"{type(e).__name__}: {e}")
+            print(f"[转写] GPU 版加载失败（{type(e).__name__}: {e}），改用 CPU 版")
+    if decode is None:
+        decode, release = _sv_cpu_decoder(pcfg)
+
+    with wave.open(str(audio_path), "rb") as wf:
+        total_secs = wf.getnframes() / wf.getframerate()
+    chunk_secs = max(60, int(pcfg.get("chunk_secs", 300)))
+    voice = None
+    if diarize:
+        try:
+            voice = _VoicePrint(int(pcfg.get("diarize_threads", 2)))
+        except Exception as e:
+            _log("WARN", f"voice print unavailable, no speaker labels: "
+                         f"{type(e).__name__}: {e}")
+            print(f"[转写] 声纹模型加载失败（{type(e).__name__}: {e}），本次不区分说话人")
+    print(f"[转写] 使用 {label} 转写{'并区分说话人' if voice else ''}，"
+          f"录音 {total_secs / 60:.1f} 分钟 ...")
+    _log("STT", f"engine={label} audio={total_secs:.0f}s chunk_secs={chunk_secs} "
+                f"diarize={bool(voice)}")
+    # Shorter VAD segments when diarizing: one voice print per line, and a
+    # 20-second line often holds the tail of one speaker and the start of
+    # the next (seen at 21:27 of the 58-minute test meeting).
+    max_seg = float(pcfg.get("max_segment_secs", 20))
+    if voice:
+        max_seg = min(max_seg, float(pcfg.get("diarize_segment_secs", 10)))
+    min_print = float(pcfg.get("diarize_min_secs", 1.5))
+
+    vcfg = sherpa_onnx.VadModelConfig()
+    vcfg.silero_vad.model = str(vad_path)
+    vcfg.silero_vad.threshold = 0.5
+    vcfg.silero_vad.min_silence_duration = 0.5
+    vcfg.silero_vad.min_speech_duration = 0.25
+    vcfg.silero_vad.max_speech_duration = max_seg
+    vcfg.sample_rate = 16000
+    vad = sherpa_onnx.VoiceActivityDetector(vcfg, buffer_size_in_seconds=120)
+    win = vcfg.silero_vad.window_size
+
+    all_lines: list[str] = []
+    window: list[str] = []
+    items: list[dict] = []          # diarize: start / text / emb / dur per line
+    # Voice prints run on their own thread, overlapping the next segment's
+    # decode: decode is on the GPU (mlx) while cam++ is on the CPU, and done
+    # one after the other they were two equal halves of the wall time
+    # (19-min recording: decode 7.9 s, voice prints 8.7 s, 26.6 s in all).
+    # One worker, so prints are computed in order by one extractor instance;
+    # `items` holds the future until the end, the result is identical.
+    emb_ex = (concurrent.futures.ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="voiceprint") if voice else None)
+    pending: "collections.deque" = collections.deque()
+    state = {"idx": 0, "next_cut": float(chunk_secs), "failed": 0}
+
+    def flush_window():
+        if voice:                   # labels need the whole meeting: emit at the end
+            window.clear()
+            return
+        if window and on_chunk_done:
+            on_chunk_done("\n".join(window), state["idx"])
+        if window:
+            state["idx"] += 1
+        window.clear()
+
+    def drain():
+        while not vad.empty():
+            start = vad.front.start / 16000
+            seg = np.array(vad.front.samples, dtype=np.float32)
+            vad.pop()
+            if start >= state["next_cut"]:
+                flush_window()
+                while start >= state["next_cut"]:
+                    state["next_cut"] += chunk_secs
+            try:
+                text = decode(seg)
+            except Exception as e:     # one bad segment must not sink the meeting
+                state["failed"] += 1
+                _log("ERR", f"sensevoice segment @{start:.1f}s failed: "
+                            f"{type(e).__name__}: {e}")
+                continue
+            if text:
+                line = f"[{start:05.1f}s] {text}"
+                all_lines.append(line)
+                window.append(line)
+                if voice:
+                    dur = seg.size / 16000
+                    fut = None
+                    if dur >= min_print:
+                        fut = emb_ex.submit(voice.embed, seg)
+                        pending.append(fut)
+                        while len(pending) > _VOICEPRINT_MAX_PENDING:
+                            concurrent.futures.wait([pending.popleft()])
+                    items.append({"start": start, "text": text, "emb": fut, "dur": dur})
+
+    t0 = time.time()
+    done = 0.0
+    try:
+        if on_progress:
+            on_progress(10)
+        # Read + resample the next 30 s block while this one is decoded.
+        for block in _prefetched(_wav_blocks_16k(audio_path)):
+            _pipeline_check_cancelled()
+            for i in range(0, block.size, win):
+                vad.accept_waveform(block[i:i + win])
+            drain()
+            done += block.size / 16000
+            if on_progress and total_secs > 0:
+                on_progress(10 + int(min(1.0, done / total_secs) * 28))
+        vad.flush()
+        drain()
+        flush_window()
+        for it in items:
+            fut, it["emb"] = it["emb"], None
+            if fut is None:
+                continue
+            try:
+                it["emb"] = fut.result()
+            except Exception as ex:
+                _log("ERR", f"voice print @{it['start']:.1f}s: "
+                            f"{type(ex).__name__}: {ex}")
+    finally:
+        if emb_ex is not None:
+            emb_ex.shutdown(wait=True, cancel_futures=True)
+        if release:
+            try:
+                release()
+            except Exception as e:
+                _log("WARN", f"sensevoice release failed: {type(e).__name__}: {e}")
+    _log("STT", f"sensevoice done engine={label} wall={time.time() - t0:.1f}s "
+                f"lines={len(all_lines)} failed_segments={state['failed']}")
+    if voice:
+        return _emit_diarized(items, audio_path, pcfg, chunk_secs, on_chunk_done, t0)
+    print(f"[转写] 完成，用时 {time.time() - t0:.0f} 秒，共 {len(all_lines)} 句")
+    return "\n".join(all_lines)
+
+
+def _emit_diarized(items: "list[dict]", audio_path: Path, pcfg: dict,
+                   chunk_secs: int, on_chunk_done, t0: float) -> str:
+    """Cluster the meeting's voice prints, label each line, merge consecutive
+    lines of one speaker (as FunASR's `_spk_lines` does) and hand the polish
+    step its chunks."""
+    cap = _meeting_speaker_cap(audio_path, int(pcfg.get("diarize_max_speakers", 10)))
+    try:
+        nums = _diarize_lines(items, float(pcfg.get("diarize_threshold", 0.3)), cap,
+                              min_secs=float(pcfg.get("diarize_min_speaker_secs", 20)))
+    except Exception as e:
+        _log("ERR", f"diarization failed, unlabelled transcript: {type(e).__name__}: {e}")
+        nums = [None] * len(items)
+    windows: "list[list[str]]" = []
+    cur_win, cur_spk, cur_start, cur_parts = -1, None, 0.0, []
+
+    def close():
+        if cur_parts:
+            tag = f"[说话人{cur_spk}] " if cur_spk else ""
+            windows[-1].append(f"[{cur_start:05.1f}s] {tag}{_join_sentences(cur_parts)}")
+
+    for it, n in zip(items, nums):
+        w = int(it["start"] // chunk_secs)
+        if w != cur_win or n != cur_spk:
+            close()
+            if w != cur_win:
+                windows.append([])
+                cur_win = w
+            cur_spk, cur_start, cur_parts = n, it["start"], []
+        cur_parts.append(it["text"])
+    close()
+    speakers = len({n for n in nums if n})
+    _log("STT", f"diarized lines={len(items)} speakers={speakers} cap={cap} "
+                f"printed={sum(it['emb'] is not None for it in items)}")
+    print(f"[转写] 完成，用时 {time.time() - t0:.0f} 秒，共 {len(items)} 句，"
+          f"区分出 {speakers} 位说话人")
+    if on_chunk_done:
+        for i, lines in enumerate(windows):
+            if lines:
+                on_chunk_done("\n".join(lines), i)
+    return "\n".join(l for w in windows for l in w)
+
+
+def _models_missing_for_local_stt(engine: str, diarize: bool = False) -> "list[tuple[str, int]]":
+    items = []
+    if diarize and not _spk_onnx_path().exists():
+        items.append(("cam++ 声纹", _SPK_ONNX_MB))
+    if not _silero_vad_path().exists():
+        items.append(("Silero VAD", 1))
+    if engine == "sensevoice_mlx":
+        if not _sv_mlx_ready():
+            items.append(("SenseVoice Small（GPU 版）", _SV_MLX_MB))
+    elif not _sensevoice_ready():
+        items.append(("SenseVoice Small", 230))
+    return items
 
 
 # ── 转写 ──────────────────────────────────────────────────────────────────────
 
 def transcribe(audio_path: Path, provider: str, cfg: dict, on_progress=None, on_chunk_done=None) -> str:
     stt_cfgs = _deep_merge(DEFAULT_CONFIG["stt"], cfg.get("stt", {}))
+    provider = _resolve_transcribe_provider(provider, cfg)
+    if provider in _LOCAL_STT:
+        return _transcribe_sensevoice(audio_path, provider, stt_cfgs.get("sensevoice", {}),
+                                      on_progress=on_progress, on_chunk_done=on_chunk_done,
+                                      diarize=_diarize_on(cfg))
     pcfg = stt_cfgs.get(provider)
     if pcfg is None:
         print(f"[错误] 未知转写 provider '{provider}'，请在 config stt 中配置")
@@ -8661,7 +10655,48 @@ def _llm_provider_config(provider_name: str, cfg: dict) -> "dict | None":
     return _deep_merge(defaults, override)
 
 
+_REASONING_BLOCK_RE = re.compile(r"<(thinking|think)>.*?</\1>\s*", re.I | re.S)
+_REASONING_OPEN_RE = re.compile(r"<(?:thinking|think)>", re.I)
+# Why the last `_llm_run` gave up, for the GUI: it exits with SystemExit(1),
+# and the bare exit code was all the run log showed ("失败：SystemExit: 1").
+_llm_last_failure: "str | None" = None
+
+
+def _strip_leaked_reasoning(text: str) -> "tuple[str, bool]":
+    """Remove a model's reasoning that leaked into its ANSWER.
+
+    Seen for real: one polish chunk came back as a `<thinking>` block (with
+    no closing tag) followed by the corrected text, and it was saved into
+    `.polish.txt`. The notes step then pasted that reasoning into its own
+    prompt, and Claude's safeguards refused both notes calls as an attempt
+    to extract model reasoning (`[reasoning_extraction]`), so the run failed
+    with nothing but `SystemExit: 1` on screen.
+
+    Closed `<thinking>…</thinking>` / `<think>…</think>` blocks are removed.
+    Returns ``(clean, unclosed)`` — ``unclosed`` means an opening tag with no
+    end survived, so where the reasoning stops cannot be known; the caller
+    retries instead of guessing."""
+    clean = _REASONING_BLOCK_RE.sub("", text)
+    return clean, bool(_REASONING_OPEN_RE.search(clean))
+
+
+def _llm_failure_summary(problems: "list[str]") -> str:
+    """One readable line per provider for the UI (the log keeps it all)."""
+    out = []
+    for prob in problems:
+        name, _, rest = prob.partition(": ")
+        if "safeguards flagged" in rest:
+            hint = ("Claude 安全机制拒绝了这次请求（内容被判定为在索取模型推理过程）"
+                    if "reasoning_extraction" in rest else "Claude 安全机制拒绝了这次请求")
+            out.append(f"{name}: {hint}")
+            continue
+        line = next((ln.strip() for ln in rest.splitlines() if ln.strip()), rest)
+        out.append(f"{name}: {line[:200]}")
+    return "\n".join(out)
+
+
 def _llm_run(prompt: str, provider_name: str, cfg: dict, label: str) -> str:
+    global _llm_last_failure
     effective_provider, is_probe = _llm_select_provider(provider_name, cfg)
     chain = _llm_provider_chain(effective_provider, cfg)
     problems: "list[str]" = []
@@ -8677,6 +10712,17 @@ def _llm_run(prompt: str, provider_name: str, cfg: dict, label: str) -> str:
         tag = label if i == 0 else f"{label}·{name}"
         try:
             result = _llm_call_one(prompt, name, pcfg, cfg, tag, timeout)
+            result, unclosed = _strip_leaked_reasoning(result)
+            if unclosed:
+                # Rare and non-deterministic: one more try usually comes back
+                # clean. If it does not, let the fallback chain handle it —
+                # never return reasoning as the answer.
+                _log("WARN", f"{tag}: reply contains unclosed reasoning tag, retrying once")
+                result, unclosed = _strip_leaked_reasoning(
+                    _llm_call_one(prompt, name, pcfg, cfg, tag, timeout))
+                if unclosed:
+                    raise _LLMCallFailed(
+                        "error", "回复里混入了模型的推理过程（<thinking> 未闭合），重试后仍然如此")
             if is_probe and name == provider_name:
                 _llm_mark_primary_probe_success(provider_name, cfg)
             return result
@@ -8699,6 +10745,7 @@ def _llm_run(prompt: str, provider_name: str, cfg: dict, label: str) -> str:
                         pass                # break the pipeline it observes
     print(f"[错误] 所有 provider 都失败了（{label}）:\n  "
           + "\n  ".join(problems))
+    _llm_last_failure = f"{label}：{_llm_failure_summary(problems)}"
     sys.exit(1)
 
 
@@ -8706,7 +10753,8 @@ def _llm_call_one(prompt: str, name: str, pcfg: dict, cfg: dict,
                   label: str, timeout: int) -> str:
     ptype = pcfg.get("type", name)
     if ptype == "claude-cli":
-        return _llm_claude_cli(prompt, label, timeout, model=pcfg.get("model", ""))
+        return _llm_claude_cli(prompt, label, timeout, model=pcfg.get("model", ""),
+                               pcfg=pcfg, cfg=cfg)
     elif ptype == "codex-cli":
         return _llm_codex_cli(prompt, label, timeout, pcfg)
     elif ptype == "openai":
@@ -8716,13 +10764,39 @@ def _llm_call_one(prompt: str, name: str, pcfg: dict, cfg: dict,
     raise _LLMCallFailed("error", f"不支持的 provider type: {ptype}")
 
 
-def _llm_claude_cli(prompt: str, label: str, timeout: int, model: str = "") -> str:
+def _claude_isolation_args(pcfg: "dict | None", cfg: "dict | None") -> "list[str]":
+    """Flags that make `claude -p` a plain text completion (see
+    `llm.claude.isolated`): no user/project settings (so no hooks, plugins or
+    pinned options), no MCP servers, no tools, no skills or slash commands,
+    no saved session, and a one-line system prompt instead of the agent's.
+    Auth is unaffected — it lives in the CLI's credential store."""
+    pcfg = pcfg or {}
+    args: "list[str]" = []
+    if pcfg.get("isolated", True):
+        system = _resolve_prompt(cfg or {}, "llm_system").strip()
+        args += ["--setting-sources", "", "--strict-mcp-config", "--tools", "",
+                 "--disable-slash-commands", "--no-session-persistence"]
+        if system:
+            args += ["--system-prompt", system]
+    effort = str(pcfg.get("effort") or "").strip()
+    if effort:
+        args += ["--effort", effort]
+    return args
+
+
+def _llm_claude_cli(prompt: str, label: str, timeout: int, model: str = "",
+                    pcfg: "dict | None" = None, cfg: "dict | None" = None) -> str:
     # Pre-check before spawning so a cancel that already happened doesn't
     # waste a subprocess startup.
     _pipeline_check_cancelled()
     cmd = ["claude", "-p", prompt]
     if model:
         cmd += ["--model", model]
+    cmd += _claude_isolation_args(pcfg, cfg)
+    # An isolated call also runs in an empty directory, so no CLAUDE.md is
+    # discovered from the working directory (the repo's own is ~30 KB).
+    workdir = (tempfile.mkdtemp(prefix="meetingscribe-claude-")
+               if (pcfg or {}).get("isolated", True) else None)
     popen_kwargs = {
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
@@ -8740,6 +10814,17 @@ def _llm_claude_cli(prompt: str, label: str, timeout: int, model: str = "") -> s
         # child, leaving orphan grandchildren that keep talking to the
         # API and produce the "cancel didn't terminate" UX.
         popen_kwargs["start_new_session"] = True
+    if workdir:
+        popen_kwargs["cwd"] = workdir
+    try:
+        return _llm_claude_cli_run(cmd, popen_kwargs, label, timeout)
+    finally:
+        if workdir:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+
+def _llm_claude_cli_run(cmd: "list[str]", popen_kwargs: dict, label: str,
+                        timeout: int) -> str:
     try:
         proc = subprocess.Popen(cmd, **popen_kwargs)
     except OSError as e:
@@ -8878,7 +10963,7 @@ def _llm_codex_cli(prompt: str, label: str, timeout: int, pcfg: dict) -> str:
 def _llm_codex_cli_body(prompt: str, label: str, timeout: int, pcfg: dict,
                         tmpdir: Path) -> str:
     out_path = tmpdir / "codex-out.txt"
-    # An omitted profile keeps old `codex` configs on the AfterShip proxy.
+    # An omitted profile keeps old `codex` configs on the proxy profile.
     # An explicit empty profile is meaningful: it selects the personal Codex
     # account and must produce plain `codex exec`.
     profile = str(pcfg["profile"] if "profile" in pcfg else "proxy").strip()
@@ -9032,6 +11117,34 @@ def _llm_gemini(prompt: str, pcfg: dict, label: str, timeout: int) -> str:
         raise _llm_http_failed("Gemini", e, timeout) from e
 
 
+def _polish_workers(cfg: dict, burst: bool) -> "tuple[int, str]":
+    """Polish concurrency, and where the number came from (for the log).
+
+    Two situations with opposite answers, both measured on the same 147-min
+    meeting:
+      * chunks trickle in DURING transcription (no speaker labels): 3 workers
+        keep up, and 3 → 6 bought 21 s for ~1 GB more memory, because the
+        tail is the last chunk's own call, not a queue;
+      * every chunk is ready AT ONCE — speaker labels on (numbers need the
+        whole meeting, so `_emit_diarized` hands all 26 chunks over at the
+        end) or re-polishing an existing raw transcript: then it IS a queue,
+        and 3 workers ran 26 chunks in ~9 rounds of 30–40 s = 254 s.
+    ``polish_burst_workers`` (default 10) applies only to the second case and
+    never lowers ``polish_max_workers``. Each extra worker is one more
+    `claude -p` process, ~150 MB since the calls are isolated (it was ~340 MB
+    as a full agent session). Measured 2026-12-15 on a 132-min meeting's 25
+    chunks: 6 workers 138.6 s, 10 workers 83.8 s, peak claude memory
+    0.86 → 1.49 GB, output alike."""
+    _w = cfg.get("polish_max_workers", DEFAULT_CONFIG["polish_max_workers"])
+    base = _w if _w > 0 else max(4, (os.cpu_count() or 8) // 2)
+    source = "config" if _w > 0 else "auto"
+    if burst:
+        b = cfg.get("polish_burst_workers", DEFAULT_CONFIG["polish_burst_workers"])
+        if isinstance(b, int) and b > base:
+            return b, "burst"
+    return base, source
+
+
 def polish_transcript(transcript: str, provider: str, cfg: dict,
                       mode: str = "meeting", roster: str = "") -> str:
     import concurrent.futures
@@ -9052,14 +11165,14 @@ def polish_transcript(transcript: str, provider: str, cfg: dict,
     total = len(chunks)
     if total == 0:
         return ""
-    _w = cfg.get("polish_max_workers", DEFAULT_CONFIG["polish_max_workers"])
-    max_workers = _w if _w > 0 else max(4, (os.cpu_count() or 8) // 2)
+    # Every chunk is ready at once here: a burst.
+    max_workers, source = _polish_workers(cfg, burst=True)
     effective = min(max_workers, total)
     _log(
         "POLISH",
         f"concurrency: workers={max_workers} effective={effective} "
-        f"(source={'config' if _w > 0 else 'auto'}, config_value={_w}, "
-        f"cpu_count={os.cpu_count()}) total_chunks={total} provider={provider} mode={mode}",
+        f"(source={source}, cpu_count={os.cpu_count()}) total_chunks={total} "
+        f"provider={provider} mode={mode}",
     )
     print(f"[校对] 并行调用 {provider}（{mode} 模式，共 {total} 块，并发 {effective}）...")
 
@@ -9088,7 +11201,7 @@ _MODE_LABELS_ZH = {
 
 def generate_notes(transcript: str, provider: str, cfg: dict,
                    mode: str = "meeting", background: str = "",
-                   roster: str = "") -> str:
+                   roster: str = "", meeting: str = "") -> str:
     import concurrent.futures
     label = _MODE_LABELS_ZH.get(mode, _MODE_LABELS_ZH["meeting"])
     print(f"[{label}] 并行生成中英文版本（{provider}）...")
@@ -9109,15 +11222,20 @@ def generate_notes(transcript: str, provider: str, cfg: dict,
     # assigned work to two people who were never in the room. The roster is
     # what lets the prompt say "an owner normally comes from this list".
     people = roster.strip() or "（无）"
+    # Title / date / time / location (_meeting_brief). The date is what lets
+    # the notes turn 「明天」「20 号」 into real dates.
+    info = meeting.strip() or "（无）"
     prompt_zh = (_resolve_prompt(cfg, "notes_zh", mode=mode)
                  .replace("{hotwords}", hotwords)
                  .replace("{roster}", people)
                  .replace("{context}", bg)
+                 .replace("{meeting}", info)
                  .replace("{transcript}", transcript))
     prompt_en = (_resolve_prompt(cfg, "notes_en", mode=mode)
                  .replace("{hotwords}", hotwords)
                  .replace("{roster}", people)
                  .replace("{context}", bg)
+                 .replace("{meeting}", info)
                  .replace("{transcript}", transcript))
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
         fut_zh = ex.submit(_llm_run, prompt_zh, provider, cfg, f"{label}(中文)")
@@ -9509,6 +11627,32 @@ def _migrate_inline_hotword() -> None:
                 f"{CONFIG_FILE.name} into {HOTWORD_FILE.name}")
 
 
+_HOTWORD_UPDATE_LOCK = threading.Lock()
+
+
+def _auto_update_hotwords_async(transcript: str, provider: str, cfg: dict,
+                                on_done=None) -> threading.Thread:
+    """Run `_auto_update_hotwords` on a background thread.
+
+    The GUI used to report a run as done only after this step — one more LLM
+    call, 19 s measured on a 147-min meeting, AFTER the transcript and notes
+    were already on disk. Its result only matters to the NEXT recording, so
+    nothing waits for it now. Non-daemon, so quitting the app lets it finish
+    (and the file write is atomic regardless); serialised by a lock so two
+    quick runs can't interleave read-modify-write on hotword.jsonc."""
+    def _run():
+        with _HOTWORD_UPDATE_LOCK:
+            added = _auto_update_hotwords(transcript, provider, cfg)
+        if on_done is not None:
+            try:
+                on_done(added)
+            except Exception as e:   # observer must not take the thread down
+                _log("WARN", f"hotword on_done failed: {type(e).__name__}: {e}")
+    t = threading.Thread(target=_run, name="hotword-update", daemon=False)
+    t.start()
+    return t
+
+
 def _auto_update_hotwords(transcript: str, provider: str, cfg: dict) -> "list[str]":
     """方案 A+B 入口：纪要/总结生成后调用。绝不抛异常——热词维护失败
     不允许影响已经成功的转写/纪要流水线。Returns the newly added terms."""
@@ -9539,6 +11683,85 @@ def _auto_update_hotwords(transcript: str, provider: str, cfg: dict) -> "list[st
         return []
 
 
+# ── 纪要与校对并行 ────────────────────────────────────────────────────────────
+_RAW_TIMESTAMP_RE = re.compile(r"^\[\d+(?:\.\d+)?s\]\s*", re.M)
+
+
+def _raw_for_notes(raw: str) -> str:
+    """The raw transcript as notes input: per-line `[12.3s]` timestamps
+    dropped (they are noise to a summariser and ~8 % of the characters),
+    `[说话人N]` labels kept — the notes prompts read the turn structure."""
+    return _RAW_TIMESTAMP_RE.sub("", raw)
+
+
+class _EarlyNotes:
+    """Run the notes step from the RAW transcript, concurrently with polish.
+
+    Why: after transcription ends, polish still needs ~2.5 minutes for the
+    last chunk (it can only be submitted once STT finishes, and one call
+    takes that long no matter how many workers are free), and the notes step
+    then waited for it before spending another ~2 minutes of its own.
+    Measured on one 147-minute meeting, same machine, one run each: notes
+    after polish → 267 s from end of STT to done; notes from raw, started
+    the moment STT ended → 128 s, the notes step hidden entirely inside the
+    polish tail. Raising `polish_max_workers` 3 → 6 instead bought 21 s for
+    ~1 GB more memory, because the tail is one call, not a queue.
+
+    Quality held: the notes LLM reads past ASR noise on its own, and the
+    raw-sourced notes kept both halves of the meeting, the same structure,
+    and were MORE conservative with owners (more 待确认). The polished
+    transcript is still produced and saved as before, and still feeds the
+    hotword update. `notes_overlap_polish: false` restores the old order.
+
+    `fn(transcript) -> str` is the notes step (meeting notes or a custom
+    goal). `start()` is safe to call from the transcription thread; it never
+    raises. `result()` returns None when nothing was started, so the caller
+    falls back to running the notes step on the polished text. On any
+    failure path call `abandon()`: the in-flight calls are left to finish in
+    the background (a cancel kills them through `_pipeline_kill_popens`)
+    rather than blocking the error from surfacing."""
+
+    def __init__(self, fn, cfg: dict, notify=None):
+        import concurrent.futures
+        self._fn = fn
+        self._notify = notify
+        self._enabled = bool(cfg.get("notes_overlap_polish",
+                                     DEFAULT_CONFIG["notes_overlap_polish"]))
+        self._ex = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="notes-early")
+        self._fut = None
+
+    def start(self, raw: str) -> None:
+        if not self._enabled or self._fut is not None:
+            return
+        text = _raw_for_notes(raw or "")
+        if not text.strip():
+            return
+        _log("PIPELINE", f"notes started from raw transcript ({len(text)} chars), "
+                         "concurrently with polish")
+        msg = "[纪要] 转写完成，用原稿同时生成纪要（不等校对）..."
+        print(msg)
+        if self._notify is not None:
+            try:
+                self._notify(msg)
+            except Exception as e:      # UI hook must not break the pipeline
+                _log("WARN", f"early notes notify failed: {type(e).__name__}: {e}")
+        self._fut = self._ex.submit(self._fn, text)
+
+    def result(self) -> "str | None":
+        if self._fut is None:
+            return None
+        try:
+            return self._fut.result()
+        finally:
+            self._ex.shutdown(wait=False)
+
+    def abandon(self) -> None:
+        if self._fut is not None and not self._fut.done():
+            _log("PIPELINE", "early notes abandoned (pipeline failed or was cancelled)")
+        self._ex.shutdown(wait=False, cancel_futures=True)
+
+
 def transcribe_and_polish(
     audio_path: Path,
     transcribe_provider: str,
@@ -9547,24 +11770,33 @@ def transcribe_and_polish(
     mode: str,
     on_progress=None,
     roster: str = "",
+    on_raw_ready=None,
 ) -> tuple[str, str]:
-    """Overlap FunASR transcription and polish: submit each completed chunk for polishing immediately.
-    Falls back to sequential for non-funasr providers.
+    """Overlap local transcription (FunASR / SenseVoice) and polish: submit each
+    completed chunk for polishing immediately. Cloud providers run sequentially.
     Returns (raw_transcript, polished_transcript).
+
+    ``on_raw_ready(raw)`` fires once transcription has finished and BEFORE the
+    polish tail is awaited — the hook `_EarlyNotes.start` uses to begin the
+    notes step while the last polish chunks are still in flight.
     """
     import concurrent.futures
 
-    if transcribe_provider != "funasr":
+    transcribe_provider = _resolve_transcribe_provider(transcribe_provider, cfg)
+    if transcribe_provider != "funasr" and transcribe_provider not in _LOCAL_STT:
         raw = transcribe(audio_path, transcribe_provider, cfg, on_progress=on_progress)
+        if on_raw_ready is not None:
+            on_raw_ready(raw)
         polished = polish_transcript(raw, polish_provider, cfg, mode, roster)
         return raw, polished
 
-    _w = cfg.get("polish_max_workers", DEFAULT_CONFIG["polish_max_workers"])
-    max_polish_workers = _w if _w > 0 else max(4, (os.cpu_count() or 8) // 2)
+    # With speaker labels every chunk arrives at the END of transcription,
+    # all at once (see _polish_workers).
+    max_polish_workers, source = _polish_workers(cfg, burst=_diarize_on(cfg))
     _log(
         "POLISH",
         f"transcribe_and_polish concurrency: polish_workers={max_polish_workers} "
-        f"(source={'config' if _w > 0 else 'auto'}, config_value={_w}, "
+        f"(source={source}, diarize={_diarize_on(cfg)}, "
         f"cpu_count={os.cpu_count()}) polish_provider={polish_provider}",
     )
 
@@ -9587,6 +11819,8 @@ def transcribe_and_polish(
 
         raw_all = transcribe(audio_path, transcribe_provider, cfg,
                              on_progress=on_progress, on_chunk_done=on_chunk_done)
+        if on_raw_ready is not None:
+            on_raw_ready(raw_all)
 
         try:
             _warmup_fut.result(timeout=30)
@@ -9777,7 +12011,8 @@ def enrich_goal_prompt(name: str, goal: str, provider: str, cfg: dict) -> str:
 
 
 def generate_goal_notes(transcript: str, provider: str, cfg: dict, goal: dict,
-                        background: str = "", roster: str = "") -> str:
+                        background: str = "", roster: str = "",
+                        meeting: str = "") -> str:
     """Run one custom goal over a polished transcript (single LLM call — the
     goal's own prompt decides the language, unlike the zh+en built-ins)."""
     # A goal saved with a description but no prompt still works: the
@@ -9795,6 +12030,7 @@ def generate_goal_notes(transcript: str, provider: str, cfg: dict, goal: dict,
               .replace("{hotwords}", _cfg_hotword(cfg) or "（无）")
               .replace("{roster}", roster.strip() or "（无）")
               .replace("{context}", background.strip() or "（无）")
+              .replace("{meeting}", meeting.strip() or "（无）")
               .replace("{transcript}", transcript))
     return _llm_run(prompt, provider, cfg, label)
 
@@ -9850,6 +12086,100 @@ def _split_meeting_stem(stem: str) -> tuple[str | None, str | None]:
     return ts, custom or None
 
 
+# ── 按年月分目录 ──────────────────────────────────────────────────────────────
+# recordings/YYYYMM/<timestamp>[.<name>].<suffix>. The month comes from the
+# stem's own timestamp, never from mtime or "now" at write time, so every
+# companion file of one meeting — written minutes or days apart — lands in
+# the same folder as its .wav. The root may still hold flat files (older
+# versions, or a file dropped there by hand); every reader scans both, and
+# `_migrate_recordings_to_month_dirs` moves them in at startup.
+_MONTH_DIR_RE = re.compile(r"^\d{6}$")
+_FLAT_FILE_TS_RE = re.compile(r"^(\d{8}_\d{6})")
+
+
+def _recordings_root() -> Path:
+    """Module-level twin of the GUI's local RECORDINGS_DIR (read through
+    CONFIG_DIR at call time, so tests that patch CONFIG_DIR are honoured)."""
+    return CONFIG_DIR / "recordings"
+
+
+def _month_dir_for_stem(root: Path, stem: str) -> Path:
+    """``root/YYYYMM`` for a ``<timestamp>[.<name>]`` stem; ``root`` itself
+    when the stem carries no valid timestamp."""
+    ts, _ = _split_meeting_stem(stem)
+    return root / ts[:6] if ts else root
+
+
+def _new_recording_path(root: Path, stem: str) -> Path:
+    """Where a new ``<stem>.wav`` goes: its month folder, created on demand."""
+    d = _month_dir_for_stem(root, stem)
+    d.mkdir(parents=True, exist_ok=True)
+    return d / f"{stem}.wav"
+
+
+def _recording_dirs(root: Path) -> "list[Path]":
+    """Every folder that can hold recordings: month folders (newest first),
+    then the root for flat legacy files. Missing root → []."""
+    if not root.is_dir():
+        return []
+    months = sorted((d for d in root.iterdir()
+                     if d.is_dir() and _MONTH_DIR_RE.match(d.name)),
+                    key=lambda d: d.name, reverse=True)
+    return [*months, root]
+
+
+def _migrate_recordings_to_month_dirs(root: Path) -> "tuple[int, list[str]]":
+    """Move flat ``root/<timestamp>…`` files into ``root/YYYYMM/``.
+
+    Idempotent and cheap (one directory listing) — runs at every startup of
+    the GUI and of the CLI commands that touch recordings. A rename within
+    one folder tree, so nothing is copied and nothing is deleted. A name
+    already present in the month folder is left where it is and reported,
+    never overwritten. Files without a timestamp prefix are not ours to
+    move. Returns ``(moved, problems)``."""
+    if not root.is_dir():
+        return 0, []
+    moved, problems = 0, []
+    for f in sorted(root.iterdir()):
+        if not f.is_file():
+            continue
+        m = _FLAT_FILE_TS_RE.match(f.name)
+        if not m:
+            continue
+        try:
+            datetime.strptime(m.group(1), "%Y%m%d_%H%M%S")
+        except ValueError:
+            continue
+        dest = root / m.group(1)[:6] / f.name
+        if dest.exists():
+            problems.append(f"{f.name}: already exists in {dest.parent.name}/")
+            _log("REC", f"month-dir migration skipped {f.name}: target exists")
+            continue
+        try:
+            dest.parent.mkdir(exist_ok=True)
+            f.rename(dest)
+            moved += 1
+        except OSError as e:
+            problems.append(f"{f.name}: {type(e).__name__}: {e}")
+            _log("ERR", f"month-dir migration failed {f.name}: {type(e).__name__}: {e}")
+    if moved or problems:
+        _log("REC", f"month-dir migration: moved={moved} problems={len(problems)}")
+    return moved, problems
+
+
+def _resolve_recording_path(p: Path) -> Path:
+    """A user-supplied path to a flat ``recordings/<file>`` that has since
+    moved into its month folder → the new location; anything else as is."""
+    if p.exists():
+        return p
+    m = _FLAT_FILE_TS_RE.match(p.name)
+    if m:
+        moved = p.parent / m.group(1)[:6] / p.name
+        if moved.exists():
+            return moved
+    return p
+
+
 def _scan_meeting_artifacts(recordings_dir: Path) -> list[dict]:
     """Discover meetings from audio files and any surviving text artifacts.
 
@@ -9861,13 +12191,19 @@ def _scan_meeting_artifacts(recordings_dir: Path) -> list[dict]:
         return []
 
     stems: dict[str, dict[str, Path]] = {}
-    for path in recordings_dir.iterdir():
+    # The folder each stem lives in, for the canonical wav path of a meeting
+    # whose audio was deleted. Month folders come first in the walk, so a
+    # stem split between root and month folder resolves to the month folder.
+    homes: dict[str, Path] = {}
+    paths = [p for d in _recording_dirs(recordings_dir) for p in d.iterdir()]
+    for path in paths:
         if not path.is_file():
             continue
         if path.suffix.lower() == ".wav":
             stem = path.stem
             if _split_meeting_stem(stem)[0]:
                 stems.setdefault(stem, {})["wav"] = path
+                homes.setdefault(stem, path.parent)
             continue
         # Checked before the suffix table: `.goal-<id>.md` also ends in the
         # legacy `.md`, which would mint a phantom meeting whose custom name
@@ -9877,6 +12213,7 @@ def _scan_meeting_artifacts(recordings_dir: Path) -> list[dict]:
             stem = path.name[:gm.start()]
             if _split_meeting_stem(stem)[0]:
                 stems.setdefault(stem, {}).setdefault("goals", {})[gm.group(1)] = path
+                homes.setdefault(stem, path.parent)
             continue
         suffix = next((s for s in _MEETING_ARTIFACT_SUFFIXES
                        if path.name.endswith(s)), None)
@@ -9885,10 +12222,11 @@ def _scan_meeting_artifacts(recordings_dir: Path) -> list[dict]:
         stem = path.name[:-len(suffix)]
         if _split_meeting_stem(stem)[0]:
             stems.setdefault(stem, {})[suffix] = path
+            homes.setdefault(stem, path.parent)
 
     out: list[dict] = []
     for stem, files in stems.items():
-        wav = files.get("wav", recordings_dir / f"{stem}.wav")
+        wav = files.get("wav", homes.get(stem, recordings_dir) / f"{stem}.wav")
         meeting_md = files.get(".meeting.md")
         interview_md = files.get(".interview.md")
         sharing_md = files.get(".sharing.md")
@@ -9925,7 +12263,12 @@ def _scan_meeting_artifacts(recordings_dir: Path) -> list[dict]:
             # goal id → output path, for the 自定义目标 outputs.
             "goal_paths": goal_paths,
         })
-    return sorted(out, key=lambda item: item["mtime"], reverse=True)
+    # Newest RECORDING first, by the stem's own timestamp. Sorting by the
+    # newest file's mtime put a meeting at the top whenever anything of it
+    # was rewritten — regenerated notes, a rename, deleting its audio — so
+    # an October meeting summarised today sat above yesterday's.
+    return sorted(out, key=lambda item: (_split_meeting_stem(item["stem"])[0] or "",
+                                         item["mtime"]), reverse=True)
 
 
 def _sanitize_meeting_custom_name(name: str) -> str:
@@ -10024,6 +12367,65 @@ def _delete_meeting_files(wav_path: Path) -> tuple[int, list[str]]:
             errors.append(f"{f.name}: {type(e).__name__}: {e}")
             _log("ERR", f"delete failed {f.name}: {type(e).__name__}: {e}")
     return deleted, errors
+
+
+
+def _meeting_has_text(m: dict) -> bool:
+    """True when a scanned meeting keeps something readable without its
+    audio: a transcript (raw / polished), a summary or a goal output."""
+    return bool(m.get("has_raw") or m.get("has_polish") or m.get("has_md"))
+
+
+def _pipeline_can_run(m: dict) -> bool:
+    """Whether a pipeline can run for a scanned meeting: it needs the audio,
+    or — after 仅删除录音文件 — a transcript to start from (the worker then
+    skips transcription and runs polish / notes from the text)."""
+    if m.get("audio_exists", True):
+        return True
+    return bool(m.get("has_raw") or m.get("has_polish"))
+
+
+def _human_bytes(n: int) -> str:
+    """``1.3 GB`` / ``55 MB`` / ``12 KB`` — decimal units, as Finder shows."""
+    for unit, scale in (("GB", 1e9), ("MB", 1e6), ("KB", 1e3)):
+        if n >= scale:
+            v = n / scale
+            return f"{v:.1f} {unit}" if v < 10 else f"{v:.0f} {unit}"
+    return f"{n} B"
+
+
+def _delete_meeting_audio(wav_path: Path) -> "tuple[int, str | None]":
+    """Delete ONLY a meeting's ``.wav``, keeping every text artifact.
+
+    Recordings dominate disk use: they are 48 kHz / 2-channel / 16-bit WAV,
+    ~690 MB per hour (one 111-minute meeting is 1.3 GB, and all recordings
+    on the developer machine were 11 GB of an 11 GB folder), while the
+    transcript and notes of the same hour are a few dozen KB. Once a
+    meeting is transcribed the audio is what is worth reclaiming.
+    History keeps listing the meeting (the scanner discovers it from its
+    surviving artifacts and badges it 录音已删除), and the notes steps can
+    still run from ``.raw.txt`` / ``.polish.txt``.
+
+    Returns ``(bytes_freed, error)``; ``error`` is a human-readable string
+    or None. A missing file is not an error (already gone, 0 bytes)."""
+    wav = Path(wav_path)
+    if wav.suffix.lower() != ".wav":
+        return 0, f"{wav.name}: not a .wav file"
+    try:
+        size = wav.stat().st_size
+    except FileNotFoundError:
+        return 0, None
+    except OSError as e:
+        return 0, f"{wav.name}: {type(e).__name__}: {e}"
+    try:
+        wav.unlink()
+    except FileNotFoundError:
+        return 0, None
+    except OSError as e:
+        _log("ERR", f"delete audio failed {wav.name}: {type(e).__name__}: {e}")
+        return 0, f"{wav.name}: {type(e).__name__}: {e}"
+    _log("REC", f"delete audio only: {wav.name} ({size / 1e6:.1f} MB freed)")
+    return size, None
 
 
 # ── 日程关联（Google 日历 / Notion，经由 Claude CLI 的 MCP 连接器）──────────────
@@ -10860,6 +13262,35 @@ def _calendar_cache_put(day: str, events: "list[CalendarEvent]") -> None:
     _save_calendar_cache(days)
 
 
+def _calendar_fetched_at(day: str) -> "float | None":
+    """When ``day``'s cached list was last read successfully (epoch), or None.
+
+    Failures never touch the stamp, so this is the time of the list on screen.
+    """
+    _calendar_cache_get(day)            # pulls a disk-only entry into memory
+    with _calendar_day_lock:
+        hit = _calendar_day_cache.get(day)
+    return hit[0] if hit and hit[0] > 0 else None
+
+
+def _fmt_fetched_at(ts: "float | None") -> str:
+    """``HH:MM`` for a read made today, ``MM-DD HH:MM`` otherwise; "" for None."""
+    if not ts:
+        return ""
+    dt = datetime.fromtimestamp(ts)
+    return dt.strftime("%H:%M" if dt.date() == datetime.now().date()
+                       else "%m-%d %H:%M")
+
+
+def _calendar_list_diff(old: "list[CalendarEvent]",
+                        new: "list[CalendarEvent]") -> "tuple[int, int]":
+    """``(added, removed)`` between two lists of one day, keyed on start+title."""
+    def keys(evs):
+        return {(e.start, e.title) for e in evs or []}
+    a, b = keys(old), keys(new)
+    return len(b - a), len(a - b)
+
+
 def _calendar_events_cached(day: str, cfg: dict,
                             status: "CalendarStatus | None" = None,
                             force: bool = False
@@ -10934,8 +13365,8 @@ def _read_meeting_meta(wav_path: Path) -> dict:
 
 
 # Attendee entries that are rooms / resources rather than people. Google
-# returns meeting rooms in the same guest list as humans («CN-HQ-6-(6S1)
-# Amsterdam (8)»), and feeding a room code to the polish prompt as a person
+# returns meeting rooms in the same guest list as humans («CN-HQ-3-(3A)
+# Lisbon (8)»), and feeding a room code to the polish prompt as a person
 # would invite the model to attribute speech to it.
 # `\b` is not usable for the CJK alternatives: there is no word boundary
 # between 第三 and 会议室, so \b会议室\b never matches inside a real room name.
@@ -10950,7 +13381,7 @@ _ROOM_HINT_RE = re.compile(
 def _calendar_people(ev_meta: dict) -> "list[str]":
     """Attendee display names with rooms, resources and the location removed.
 
-    The remaining strings are still raw display names ("Qiu Yi Ran, Leo",
+    The remaining strings are still raw display names ("Jane Q. Doe, Amy",
     "jane.doe@example.com") — callers decide whether they want them as prose
     (the roster) or mined into hotword tokens.
     """
@@ -11023,6 +13454,45 @@ def _calendar_hotword_terms(meta: dict) -> "list[str]":
     if not people:
         return []
     return _notion_hotword_candidates(people, [], limit=60)
+
+
+def _meeting_brief(wav_path: "Path | None") -> str:
+    """The notes prompts' ``{meeting}`` block: when it was recorded, plus the
+    linked event's title / scheduled time / location when there is one.
+
+    The recording time comes from the file name, so even a meeting with no
+    calendar link gets a date — that is what lets the notes resolve 「明天」
+    「20 号」 into real dates. Measured on one 132-min meeting (raw transcript,
+    two runs each): with this block and the speaker rule, action items 8/7 →
+    9/9 and named owners 3/1 → 4/2, the overview used the real meeting title
+    instead of an invented one, and 「明天」 came out as 「11 月 4 日（明天）」.
+    """
+    if wav_path is None:
+        return ""
+    wav_path = Path(wav_path)
+    lines: list[str] = []
+    ts, _custom = _split_meeting_stem(wav_path.stem)
+    if ts:   # the stem regex checks digits only, not that it is a real date
+        try:
+            when = datetime.strptime(ts, "%Y%m%d_%H%M%S")
+            lines.append(f"录音时间：{when:%Y-%m-%d %H:%M}")
+        except ValueError:
+            _log("WARN", f"meeting brief: not a valid timestamp: {ts}")
+    try:
+        cal = (_read_meeting_meta(wav_path) or {}).get("calendar") or {}
+    except Exception as e:                            # pragma: no cover
+        _log("ERR", f"meeting brief: {type(e).__name__}: {e}")
+        cal = {}
+    title = (cal.get("title") or "").strip()
+    if title:
+        lines.append(f"名称：{title}")
+    start, end = (cal.get("start") or "").strip(), (cal.get("end") or "").strip()
+    if start:
+        lines.append(f"日程时间：{start}–{end}" if end else f"日程时间：{start}")
+    loc = (cal.get("location") or "").strip()
+    if loc:
+        lines.append(f"地点：{loc}")
+    return "\n".join(lines)
 
 
 def _meeting_context(wav_path: "Path | None") -> "tuple[str, str]":
@@ -11152,12 +13622,11 @@ def _import_audio_to_recordings(src: Path) -> Path:
 
     # `RECORDINGS_DIR` is a local in cmd_ui() / cmd_record(); this helper is
     # module-level so we recompute from CONFIG_DIR. Same path, same naming.
-    recordings_dir = CONFIG_DIR / "recordings"
-    recordings_dir.mkdir(parents=True, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     custom = _sanitize_meeting_custom_name(src.stem)
     stem = f"{ts}.{custom}" if custom else ts
-    dst = recordings_dir / f"{stem}.wav"
+    dst = _new_recording_path(_recordings_root(), stem)
+    recordings_dir = dst.parent
     # Disambiguate same-second collisions (rapid imports) by appending a
     # numeric suffix. Almost never happens in practice but cheap to handle.
     n = 2
@@ -11300,10 +13769,9 @@ def cmd_record(args, cfg):
 
 
 def _cmd_record_body(args, cfg):
-    recordings_dir = CONFIG_DIR / "recordings"
-    recordings_dir.mkdir(parents=True, exist_ok=True)
+    _migrate_recordings_to_month_dirs(_recordings_root())
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    audio_path = recordings_dir / f"{ts}.wav"
+    audio_path = _new_recording_path(_recordings_root(), ts)
     bypass_mon = None
 
     # Install hotplug listeners so plug/unplug during recording wakes the recorder
@@ -11431,7 +13899,7 @@ def _cmd_record_body(args, cfg):
         print(f"[错误] 未知模式 '{mode}'，可选：{list(MODES)}")
         sys.exit(1)
 
-    transcribe_provider  = getattr(args, "transcribe_provider", None)  or cfg.get("transcribe_provider", "funasr")
+    transcribe_provider  = getattr(args, "transcribe_provider", None)  or cfg.get("transcribe_provider", "auto")
     polish_provider      = getattr(args, "polish_provider", None)       or cfg.get("polish_provider", "codex_proxy")
     notes_provider       = getattr(args, "meeting_notes_provider", None) or cfg.get("meeting_notes_provider", "codex_proxy")
 
@@ -11446,37 +13914,50 @@ def _cmd_record_body(args, cfg):
     # linked Notion pages give the notes step the meeting's background.
     roster, background = _meeting_context(audio_path)
 
-    if need_transcribe and need_polish:
-        transcript_raw, transcript_polished = transcribe_and_polish(
-            audio_path, transcribe_provider, polish_provider, cfg, mode,
-            roster=roster)
-        raw_txt_path.write_text(transcript_raw, encoding="utf-8")
-        polish_path.write_text(transcript_polished, encoding="utf-8")
-    elif need_transcribe:
-        print(f"[校对] 检测到已有校对文件 {polish_path.name}，跳过校对")
-        transcript_raw = transcribe(audio_path, transcribe_provider, cfg)
-        raw_txt_path.write_text(transcript_raw, encoding="utf-8")
-        transcript_polished = polish_path.read_text(encoding="utf-8")
-    elif need_polish:
-        print(f"[转写] 检测到已有转写文件 {raw_txt_path.name}，跳过转写")
-        transcript_raw = raw_txt_path.read_text(encoding="utf-8")
-        transcript_polished = polish_transcript(transcript_raw, polish_provider, cfg,
-                                                mode, roster)
-        polish_path.write_text(transcript_polished, encoding="utf-8")
-    else:
-        print(f"[转写] 检测到已有转写文件 {raw_txt_path.name}，跳过转写")
-        print(f"[校对] 检测到已有校对文件 {polish_path.name}，跳过校对")
-        transcript_raw = raw_txt_path.read_text(encoding="utf-8")
-        transcript_polished = polish_path.read_text(encoding="utf-8")
+    def _notes(text: str) -> str:
+        return generate_notes(text, notes_provider, cfg, mode,
+                              background=background, roster=roster,
+                              meeting=_meeting_brief(audio_path))
 
-    print(f"\n[校对] 已保存: {polish_path}")
-    print("\n── 校对后转写 " + "─" * 46)
-    print(transcript_polished)
-    print("─" * 60)
+    # Notes only overlap polish when polish actually runs this time.
+    early = _EarlyNotes(_notes, cfg)
+    try:
+        if need_transcribe and need_polish:
+            transcript_raw, transcript_polished = transcribe_and_polish(
+                audio_path, transcribe_provider, polish_provider, cfg, mode,
+                roster=roster, on_raw_ready=early.start)
+            raw_txt_path.write_text(transcript_raw, encoding="utf-8")
+            polish_path.write_text(transcript_polished, encoding="utf-8")
+        elif need_transcribe:
+            print(f"[校对] 检测到已有校对文件 {polish_path.name}，跳过校对")
+            transcript_raw = transcribe(audio_path, transcribe_provider, cfg)
+            raw_txt_path.write_text(transcript_raw, encoding="utf-8")
+            transcript_polished = polish_path.read_text(encoding="utf-8")
+        elif need_polish:
+            print(f"[转写] 检测到已有转写文件 {raw_txt_path.name}，跳过转写")
+            transcript_raw = raw_txt_path.read_text(encoding="utf-8")
+            early.start(transcript_raw)
+            transcript_polished = polish_transcript(transcript_raw, polish_provider, cfg,
+                                                    mode, roster)
+            polish_path.write_text(transcript_polished, encoding="utf-8")
+        else:
+            print(f"[转写] 检测到已有转写文件 {raw_txt_path.name}，跳过转写")
+            print(f"[校对] 检测到已有校对文件 {polish_path.name}，跳过校对")
+            transcript_raw = raw_txt_path.read_text(encoding="utf-8")
+            transcript_polished = polish_path.read_text(encoding="utf-8")
 
+        print(f"\n[校对] 已保存: {polish_path}")
+        print("\n── 校对后转写 " + "─" * 46)
+        print(transcript_polished)
+        print("─" * 60)
+
+        notes = early.result()
+    except BaseException:
+        early.abandon()
+        raise
     notes_label = _MODE_LABELS_ZH.get(mode, _MODE_LABELS_ZH["meeting"])
-    notes = generate_notes(transcript_polished, notes_provider, cfg, mode,
-                           background=background, roster=roster)
+    if notes is None:
+        notes = _notes(transcript_polished)
     print(f"\n── {notes_label} " + "─" * (58 - len(notes_label)))
     print(notes)
     print("─" * 60)
@@ -11497,7 +13978,9 @@ def cmd_transcribe(args, cfg):
 
 
 def _cmd_transcribe_body(args, cfg):
-    input_path = Path(args.file)
+    _migrate_recordings_to_month_dirs(_recordings_root())
+    # A path typed (or scripted) before the month-folder move still works.
+    input_path = _resolve_recording_path(Path(args.file))
     if not input_path.exists():
         print(f"[错误] 文件不存在: {input_path}")
         sys.exit(1)
@@ -11507,9 +13990,19 @@ def _cmd_transcribe_body(args, cfg):
         print(f"[错误] 未知模式 '{mode}'，可选：{list(MODES)}")
         sys.exit(1)
 
-    transcribe_provider  = getattr(args, "transcribe_provider", None)   or cfg.get("transcribe_provider", "funasr")
+    transcribe_provider  = getattr(args, "transcribe_provider", None)   or cfg.get("transcribe_provider", "auto")
     polish_provider      = getattr(args, "polish_provider", None)        or cfg.get("polish_provider", "codex_proxy")
     notes_provider       = getattr(args, "meeting_notes_provider", None) or cfg.get("meeting_notes_provider", "codex_proxy")
+
+    def _notes(text: str) -> str:
+        # roster / background are bound below, in every input branch, before
+        # this can run.
+        return generate_notes(text, notes_provider, cfg, mode,
+                              background=background, roster=roster,
+                              meeting=_meeting_brief(audio_path))
+
+    # Notes only overlap polish when polish actually runs this time.
+    early = _EarlyNotes(_notes, cfg)
 
     # 支持直接传入 .raw.txt 或 .polish.txt，或传 .wav 自动检测跳过已完成步骤
     if input_path.suffix == ".txt" and input_path.stem.endswith(".polish"):
@@ -11519,6 +14012,7 @@ def _cmd_transcribe_body(args, cfg):
         print(f"[校对] 使用已有校对文件: {polish_path.name}（跳过转写和校对）")
         transcript_polished = polish_path.read_text(encoding="utf-8")
         transcript_raw = None
+        roster, background = _meeting_context(audio_path)
     elif input_path.suffix == ".txt" and input_path.stem.endswith(".raw"):
         # 直接传入 .raw.txt，跳过转写
         audio_path = input_path.with_name(input_path.stem[:-4] + ".wav")
@@ -11527,6 +14021,7 @@ def _cmd_transcribe_body(args, cfg):
         print(f"[转写] 使用已有转写文件: {raw_txt_path.name}（跳过转写）")
         transcript_raw = raw_txt_path.read_text(encoding="utf-8")
         transcript_polished = None
+        roster, background = _meeting_context(audio_path)
     else:
         audio_path = input_path
         # Non-WAV input → transcode into RECORDINGS_DIR first so the
@@ -11550,9 +14045,13 @@ def _cmd_transcribe_body(args, cfg):
         # linked Notion pages give the notes step the meeting's background.
         roster, background = _meeting_context(audio_path)
         if need_transcribe and need_polish:
-            transcript_raw, transcript_polished = transcribe_and_polish(
-                audio_path, transcribe_provider, polish_provider, cfg, mode,
-                roster=roster)
+            try:
+                transcript_raw, transcript_polished = transcribe_and_polish(
+                    audio_path, transcribe_provider, polish_provider, cfg, mode,
+                    roster=roster, on_raw_ready=early.start)
+            except BaseException:
+                early.abandon()
+                raise
             raw_txt_path.write_text(transcript_raw, encoding="utf-8")
             polish_path.write_text(transcript_polished, encoding="utf-8")
         elif need_transcribe:
@@ -11570,8 +14069,13 @@ def _cmd_transcribe_body(args, cfg):
             print(f"[校对] 检测到已有校对文件 {polish_path.name}，跳过校对")
             transcript_polished = polish_path.read_text(encoding="utf-8")
         else:
-            transcript_polished = polish_transcript(transcript_raw, polish_provider, cfg,
-                                                mode, roster)
+            try:
+                early.start(transcript_raw)
+                transcript_polished = polish_transcript(transcript_raw, polish_provider,
+                                                        cfg, mode, roster)
+            except BaseException:
+                early.abandon()
+                raise
             polish_path.write_text(transcript_polished, encoding="utf-8")
 
     notes_label = _MODE_LABELS_ZH.get(mode, _MODE_LABELS_ZH["meeting"])
@@ -11580,8 +14084,13 @@ def _cmd_transcribe_body(args, cfg):
     print(transcript_polished)
     print("─" * 60)
 
-    notes = generate_notes(transcript_polished, notes_provider, cfg, mode,
-                           background=background, roster=roster)
+    try:
+        notes = early.result()
+    except BaseException:
+        early.abandon()
+        raise
+    if notes is None:
+        notes = _notes(transcript_polished)
     print(f"\n── {notes_label} " + "─" * (58 - len(notes_label)))
     print(notes)
     print("─" * 60)
@@ -11725,19 +14234,19 @@ def _notion_hotword_candidates(names: "list[str]", titles: "list[str]",
     """Turn Notion names + titles into hotword candidates.
 
     Names become the form people SAY, and for a bilingual workspace that is
-    BOTH halves of 「王小明 Aaron Wang」 — measured on a real 212-person
+    BOTH halves of 「王小明 Alice Wang」 — measured on a real 212-person
     engineering directory against a real transcript of the same team: the
-    English given name was the spoken form for Aaron / Peter / Oliver (whose
+    English given name was the spoken form for Alice / Ethan / Grace (whose
     Chinese names never appear in the transcript at all), while 李雷 and 韩梅
     were spoken in Chinese. Keeping only the CJK run, as this did originally,
     threw away the useful half for three of the five names checked.
 
     Latin tokens must start capitalised and be at least 3 characters. An email
-    login splits into lowercase fragments ("he.huang" → he / huang) which are
+    login splits into lowercase fragments ("jane.doe" → jane / doe) which are
     common syllables that would bias real speech, and 2-letter tokens are
     romanised surname syllables (Li / Wu / Ma / Su / Ou / Ni) that collide
     with ordinary speech for no benefit — nobody says them alone. This keeps
-    Aaron / Peter / Oliver / Zhang / Chen and drops the debris.
+    Alice / Ethan / Grace / Zhang / Chen and drops the debris.
 
     Titles go through the existing rule-based miner
     (`_extract_hotword_candidates`) instead of being added verbatim — a title
@@ -11837,8 +14346,9 @@ def _cmd_captions_body(args, cfg):
         lc["endpoint"] = ep
     if getattr(args, "language", None):
         lc["language"] = args.language
-    if getattr(args, "chunk_ms", None):
-        lc["en_chunk_ms"] = args.chunk_ms
+    if getattr(args, "asr_model", None):
+        lc["asr_models"] = dict(lc.get("asr_models") or {},
+                                **{_caption_language(lc): args.asr_model})
     if getattr(args, "mt", None):
         lc["mt_provider"] = args.mt
     if getattr(args, "translate_to", None):
@@ -12349,10 +14859,11 @@ def _cmd_hotwords_body(args, cfg):
         _hotwords_from_notion(args, cfg, hw_cfg)
         return
 
-    recordings_dir = CONFIG_DIR / "recordings"
+    recordings_dir = _recordings_root()
     if not recordings_dir.exists():
         print(f"[热词] 录音目录不存在：{recordings_dir}")
         return
+    rec_dirs = _recording_dirs(recordings_dir)
 
     candidates: "list[str]" = []
     # Text scanned for hit counting. Built from the rule pass, which always
@@ -12360,7 +14871,7 @@ def _cmd_hotwords_body(args, cfg):
     # there would be undefined on that path.
     seen_text: "list[str]" = []
 
-    polish_files = sorted(recordings_dir.glob("*.polish.txt"))
+    polish_files = sorted(f for d in rec_dirs for f in d.glob("*.polish.txt"))
     print(f"[热词] 规则扫描 {len(polish_files)} 个 .polish.txt ...")
     for p in polish_files:
         try:
@@ -12373,7 +14884,7 @@ def _cmd_hotwords_body(args, cfg):
 
     note_files = sorted(
         f for suffix in _NOTES_SUFFIX.values()
-        for f in recordings_dir.glob(f"*{suffix}"))
+        for d in rec_dirs for f in d.glob(f"*{suffix}"))
     if (not getattr(args, "no_llm", False)
             and hw_cfg.get("llm_extract", True) and note_files):
         import concurrent.futures
@@ -12423,7 +14934,7 @@ def _cmd_hotwords_body(args, cfg):
 # command and exits if the import fails.
 #
 # Features:
-#   - Sidebar nav with THREE items (录音 / 历史 / 配置) inside a plain
+#   - Sidebar nav with FOUR items (录音 / 历史 / 翻译 / 配置) inside a plain
 #     QMainWindow + NavigationInterface — gives macOS native traffic
 #     lights on the LEFT with standard ×/−/+ hover icons.
 #   - Recording: no mic-selector row (always system audio + resolver-chosen
@@ -12467,7 +14978,8 @@ def cmd_ui(args, cfg):
 
 def _cmd_ui_body(args, cfg):
     try:
-        from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject, QThread, QPoint, QSize
+        from PyQt6.QtCore import (Qt, QTimer, pyqtSignal, QObject, QThread, QPoint, QSize,
+                                  QFileSystemWatcher)
         from PyQt6.QtGui import (
             QFont, QAction, QColor, QSyntaxHighlighter, QTextCharFormat,
             QTextCursor, QTextFormat, QGuiApplication, QIcon, QPainter, QPen,
@@ -12598,10 +15110,27 @@ def _cmd_ui_body(args, cfg):
     class ListWidget(QListWidget):
         pass
 
-    class TextEdit(QTextEdit):
+    class _NoWheelZoom:
+        """Read-only QTextEdit / QTextBrowser zoom on Ctrl+wheel, and on macOS
+        Qt's Ctrl IS the ⌘ key: trackpad-scrolling with ⌘ still held (right
+        after ⌘-Tab, say) silently enlarged the notes pane, and the zoom lives
+        on the widget's font for the rest of the session — the transcript
+        then read as 2x-size text with no way back except restarting. Strip
+        the modifier so the gesture just scrolls."""
+
+        def wheelEvent(self, e):
+            if e.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                from PyQt6.QtGui import QWheelEvent
+                e = QWheelEvent(e.position(), e.globalPosition(), e.pixelDelta(),
+                                e.angleDelta(), e.buttons(),
+                                e.modifiers() & ~Qt.KeyboardModifier.ControlModifier,
+                                e.phase(), e.inverted())
+            super().wheelEvent(e)
+
+    class TextEdit(_NoWheelZoom, QTextEdit):
         pass
 
-    class TextBrowser(QTextBrowser):
+    class TextBrowser(_NoWheelZoom, QTextBrowser):
         pass
 
     class ScrollArea(QScrollArea):
@@ -12677,12 +15206,63 @@ def _cmd_ui_body(args, cfg):
     NavigationInterface = _Sidebar
 
     RECORDINGS_DIR = CONFIG_DIR / "recordings"
+    # Move flat recordings into their YYYYMM folders before any view scans
+    # (a rename per file; logged, never fatal).
+    try:
+        _migrate_recordings_to_month_dirs(RECORDINGS_DIR)
+    except OSError as e:
+        _log("ERR", f"month-dir migration: {type(e).__name__}: {e}")
 
     # ── Helpers ────────────────────────────────────────────────────────────
 
     def _list_recordings() -> list[dict]:
         """Scan audio files and surviving companion artifacts."""
         return _scan_meeting_artifacts(RECORDINGS_DIR)
+
+    def _watch_recordings_dir(owner, on_change, delay_ms: int = 300):
+        """Call ``on_change`` (debounced) whenever an entry in RECORDINGS_DIR
+        is added, removed or renamed — including by Finder or another tool.
+
+        The views decide "生成 X" vs "打开 X" from what is on disk, but they
+        only looked when something inside the app happened; a summary renamed
+        or deleted outside the app kept its 「打开」 button, and clicking it
+        rendered ``No such file or directory``. A directory watch fires on
+        entry changes, not on in-place content writes, which is exactly the
+        set that changes a button. One write burst (an atomic tmp + rename,
+        or a rename of every sibling) arrives as several events, hence the
+        single-shot debounce. A missing directory is created rather than
+        skipped, since a watch on a path that does not exist never fires.
+
+        Recordings live in ``YYYYMM`` sub-folders, and a directory watch is
+        not recursive, so every month folder is watched too; the root's own
+        event (a new month folder appearing) re-syncs the watch list."""
+        timer = QTimer(owner)
+        timer.setSingleShot(True)
+        timer.setInterval(delay_ms)
+        timer.timeout.connect(on_change)
+        watcher = QFileSystemWatcher(owner)
+
+        def _sync_paths():
+            want = {str(d) for d in _recording_dirs(RECORDINGS_DIR)}
+            missing = sorted(want - set(watcher.directories()))
+            if missing:
+                watcher.addPaths(missing)
+
+        try:
+            RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
+            _sync_paths()
+        except OSError as e:
+            _log("WARN", f"recordings dir watch unavailable: {type(e).__name__}: {e}")
+
+        def _changed(_path):
+            try:
+                _sync_paths()
+            except OSError as e:
+                _log("WARN", f"recordings dir watch resync: {type(e).__name__}: {e}")
+            timer.start()
+
+        watcher.directoryChanged.connect(_changed)
+        return watcher, timer
 
     def _format_timestamp_label(stem: str) -> str:
         """``20260518_174926`` → ``2026/05/18 17:49``;
@@ -12915,6 +15495,18 @@ def _cmd_ui_body(args, cfg):
     # recording view's two columns. Named rather than repeated per view
     # because the horizontal value had drifted (28 / 24 / 28), which made the
     # content shift sideways when switching tabs in the left nav.
+    # Recordings a pipeline (transcribe / notes / …) is working on right now,
+    # from either the recording view or the history view. Deleting one of
+    # these would pull the files out from under the worker; deleting any
+    # OTHER meeting meanwhile is fine. GUI-thread only.
+    _BUSY_PIPELINE_WAVS: set = set()
+
+    def _pipeline_key(path) -> "Path":
+        try:
+            return Path(path).expanduser().resolve()
+        except OSError:
+            return Path(path)
+
     _VIEW_MARGIN_H = 14
     _VIEW_MARGIN_V = 24
     _VIEW_COL_GAP = 12
@@ -13196,7 +15788,40 @@ def _cmd_ui_body(args, cfg):
             # ── Nav
             "nav.recording": "录音",
             "nav.history": "历史",
+            "nav.translate": "翻译",
             "nav.config": "配置",
+            # ── Translate view
+            "tr.title": "翻译",
+            "tr.subtitle": "· 本机离线中英互译，可 ⌘V 贴入截图识字，文字和图片都不会离开这台电脑",
+            "tr.engine": "翻译模型：{name}",
+            "tr.target.auto": "自动（中 ⇄ 英）",
+            "tr.target.zh": "译成中文",
+            "tr.target.en": "译成英文",
+            "tr.src": "原文",
+            "tr.dst": "译文",
+            "tr.src.placeholder": "粘贴或输入要翻译的中文或英文，按 ⌘↩ 翻译；也可以 ⌘V 贴入截图或拖入图片",
+            "tr.btn.translate": "翻译",
+            "tr.btn.stop": "停止",
+            "tr.btn.clear": "清空",
+            "tr.btn.copy": "复制译文",
+            "tr.status.loading": "正在加载翻译模型（首次需要几秒）…",
+            "tr.status.progress": "正在翻译… {done}/{total}",
+            "tr.status.done": "翻译完成，用时 {secs:.1f} 秒",
+            "tr.status.stopped": "已停止",
+            "tr.status.nothing": "内容已经是目标语言，不需要翻译",
+            "tr.status.failed": "翻译失败：{err}",
+            "tr.copied": "译文已复制",
+            "tr.status.ocr": "正在识别图片中的文字…",
+            "tr.status.ocr_empty": "图片里没有识别到文字",
+            "tr.status.ocr_done": "已识别图片文字，等当前翻译结束后再按翻译",
+            "tr.img.tip": "点击查看大图",
+            "tr.img.remove": "移除图片（连同识别出的文字）",
+            "tr.img.preview": "图片 {i} / {n}",
+            "tr.img.queued": "等待识别",
+            "tr.img.ocr": "识别中…",
+            "tr.img.empty": "无文字",
+            "tr.img.failed": "识别失败",
+            "tr.status.ocr_failed": "图片识别失败：{err}",
             # ── Recording view
             "rec.title.idle": "开始录音",
             "rec.title.recording": "正在录音…",
@@ -13282,12 +15907,21 @@ def _cmd_ui_body(args, cfg):
             "cal.menu.manual": "✎ 手动命名…",
             "cal.menu.clear": "✕ 不关联",
             "cal.menu.refresh": "⟳ 重新读取",
+            "cal.menu.refresh_at": "⟳ 重新读取（上次读取 {at}）",
+            "cal.menu.refreshing": "⟳ 正在重新读取…",
+            "cal.sub.refreshing": "⟳ 正在重新读取日程…（当前列表读取于 {at}）",
+            "cal.refreshed_title": "日程已更新",
+            "cal.refreshed_body": "共 {n} 个日程，{at} 读取",
+            "cal.refreshed_changes": "（新增 {added} 个，移除 {removed} 个）",
+            "cal.refreshed_same": "（没有变化）",
             "cal.menu.now_suffix": "（现在）",
             "cal.menu.apply_fmt": "✓ 用「{name}」重命名本次录音",
             "cal.applied_title": "已重命名",
             "ctx.rename_from_calendar": "从当天日程重命名…",
             "ctx.cal_loading_title": "正在读取日程",
             "ctx.cal_loading_body": "正在读取 {day} 的日历，稍候…",
+            "ctx.cal_reload": "↻ 重新读取当天日程…",
+            "ctx.cal_reload_at": "↻ 重新读取当天日程…（上次读取 {at}）",
             "ctx.cal_no_events": "{day} 当天没有日程",
             "ctx.cal_pick_title": "从日程选择",
             "ctx.cal_pick_prompt": "本次录音开始于 {ts}，按匹配度排序：",
@@ -13334,31 +15968,38 @@ def _cmd_ui_body(args, cfg):
             "cfg.set.opt.p.codex_proxy": "Codex（代理，codex -p proxy）",
             "cfg.set.opt.p.codex_personal": "Codex（个人账号）",
             "cfg.set.opt.p.none": "不改用，直接报错",
+            "cfg.set.engine": "转写引擎",
+            "cfg.set.engine.desc": "录音结束后把语音转成文字用的模型。「自动」在 Apple 芯片上用 SenseVoice（GPU），其他电脑用 SenseVoice（CPU）。实测 58 分钟会议：SenseVoice GPU 版约 1 分钟、内存 2.3 GB，FunASR 约 4.5 分钟、5.3 GB；经大模型校对后 SenseVoice 更准。SenseVoice 不用热词。",
+            "cfg.set.opt.stt.auto": "自动（推荐）",
+            "cfg.set.opt.stt.sensevoice_mlx": "SenseVoice（GPU，仅 Apple 芯片）",
+            "cfg.set.opt.stt.sensevoice": "SenseVoice（CPU）",
+            "cfg.set.opt.stt.funasr": "FunASR（支持热词，较慢）",
             "cfg.set.spk": "区分说话人",
-            "cfg.set.spk.desc": "转写稿标注 [说话人N]，纪要能分清谁说了什么。代价：长录音不能分段并行，转写会慢好几倍",
+            "cfg.set.spk.desc": "用 cam++ 声纹（约 28 MB）给转写稿每句标上 [说话人N]，校对时按日程参会人把编号换成真名，纪要能分清谁说了什么。每场多花约 1 分钟，校对要等转写全部完成才开始",
+            "cfg.set.asr_en": "英语会议识别模型",
+            "cfg.set.asr_en.desc": "Nemotron EN 是纯英文模型，Nemotron 3.5 是多语言模型；数字是分块大小，越小出字越早、越耗 CPU。实测英文 WER：EN 560ms 1.4%，3.5 的 320ms 2.3%，出字时间相差在 0.15 秒内。",
+            "cfg.set.asr_zh": "中文会议识别模型",
+            "cfg.set.asr_zh.desc": "Paraformer 叠字少、英文术语认得出；Zipformer 2025 中文更准，但几乎认不出英文词。",
+            "cfg.set.asr_other": "其他语言识别模型",
+            "cfg.set.asr_other.desc": "日语、韩语、法语、德语等约 30 种语言。只做识别和翻译，翻译需选 HY-MT 引擎。",
             "cfg.set.mt": "翻译引擎",
             "cfg.set.mt.desc": "只在字幕面板「翻译」不是「不翻译」时才会用到。",
-            "cfg.set.opt.mt.hymt": "HY-MT 1.5 1.8B（推荐）",
-            "cfg.set.opt.mt.qwen": "Qwen 2.5 1.5B",
-            "cfg.set.opt.mt.nllb": "NLLB-200 600M",
+            "cfg.set.opt.mt.hymt": "Hy-MT3 1.8B（推荐，默认）",
             "cfg.set.opt.mt.marian": "opus-mt",
-            "cfg.set.mt.about.hymt": "腾讯的专用翻译模型，中英互译都准确、完整。约 1.1 GB，每句约 1 秒。加载失败时自动改用 opus-mt。",
-            "cfg.set.mt.about.qwen": "通用小模型。中文会议里，翻译的同时能纠正听错的词；但它翻不好英文，常把英文原样输出，英文会议不要选。约 1 GB，每句约 1.8 秒。加载失败时自动改用 opus-mt。",
-            "cfg.set.mt.about.nllb": "Meta 的多语言翻译模型，部分专业术语保留得更好。约 2.4 GB，每句约 1 秒。",
+            "cfg.set.mt.about.hymt": "腾讯的专用翻译模型，中英互译忠实、完整，很少漏译或自行添加内容。约 1.35 GB，每句约 1 秒。加载失败时自动改用 opus-mt。",
             "cfg.set.mt.about.marian": "最快、最小（约 0.6 GB），但较长的句子常常只翻译前半句。",
             "cfg.set.capnow": "当前字幕",
             "cfg.set.capnow.text": "识别：{lang}（{asr}）· 翻译：{mt}",
             "cfg.set.capnow.hint": "识别语言和翻译方向在录音页字幕面板的「识别」「翻译」里切换。",
             "cfg.set.capnow.lang.zh": "中文",
             "cfg.set.capnow.lang.en": "英文",
-            "cfg.set.capnow.asr.zh": "流式 Paraformer 中英双语，约 230 MB",
-            "cfg.set.capnow.asr.en": "NVIDIA Nemotron 0.6B，约 630 MB",
+            "cfg.set.capnow.asr": "{model}，约 {size}",
             "cfg.set.capnow.mt.off": "不翻译（不加载翻译模型）",
             "cfg.set.capnow.mt.on": "翻成{target}，用 {engine}",
-            "cfg.set.refine": "中文字幕二次识别",
-            "cfg.set.refine.desc": "只在识别中文时生效：用离线的 paraformer-large（与语音转文字共用）把每条字幕重新识别一遍，更准，但更占 CPU。",
+            "cfg.set.refine": "字幕二次识别",
+            "cfg.set.refine.desc": "每条字幕定稿后，用离线的 SenseVoice（约 230 MB）重新识别一遍，更准，但更占 CPU。中文整句替换；英文只补全被截断的词、更正普通词，人名、缩写和热词保留原写法。",
             "cfg.set.speaker": "字幕区分说话人",
-            "cfg.set.speaker.desc": "用 cam++ 声纹模型（约 27 MB）给每条字幕标上 [说话人N]。",
+            "cfg.set.speaker.desc": "用 cam++ 声纹模型（约 28 MB）给每条字幕标上 [说话人N]，每 3 分钟按整场声纹重新归类一次，改正前面分错的标签。",
             "cfg.set.review": "大模型复核字幕",
             "cfg.set.review.desc": "每新增两条字幕，把最近五条交给「校对文字稿」所选的大模型修正术语。这是字幕里唯一需要联网的环节，关闭后字幕完全在本地运行。",
             "cfg.set.hotwords": "自动积累热词",
@@ -13469,6 +16110,11 @@ def _cmd_ui_body(args, cfg):
             "ctx.confirm_no": "取消",
             "ctx.delete_blocked_title": "无法删除",
             "ctx.delete_blocked_msg": "当前会议正在处理流水线任务，请等任务结束后再删除。",
+            "ctx.delete_audio": "仅删除录音文件…",
+            "ctx.delete_audio_title": "删除「{name}」的录音？",
+            "ctx.delete_audio_confirm": "录音文件（{size}）会被删除，无法恢复。文字稿和纪要都会保留，之后仍可基于文字稿生成纪要，但不能再重新转写。",
+            "ctx.delete_audio_btn": "删除录音",
+            "ctx.delete_audio_done": "已删除录音，释放 {size}",
             "ctx.rename_failed_title": "重命名失败",
             "ctx.rename_failed_format": "文件名不是 <时间戳>[.<名字>] 格式，无法重命名。",
             "ctx.rename_failed_collision": "目标文件名已存在或无法重命名，请换一个名字。",
@@ -13543,7 +16189,39 @@ def _cmd_ui_body(args, cfg):
             "topbar.lang_en": "中文/EN",
             "nav.recording": "Recording",
             "nav.history": "History",
+            "nav.translate": "Translate",
             "nav.config": "Settings",
+            "tr.title": "Translate",
+            "tr.subtitle": "· Offline zh ⇄ en on this Mac; paste a screenshot (⌘V) to read its text. Nothing leaves the computer.",
+            "tr.engine": "Model: {name}",
+            "tr.target.auto": "Auto (zh ⇄ en)",
+            "tr.target.zh": "To Chinese",
+            "tr.target.en": "To English",
+            "tr.src": "Source",
+            "tr.dst": "Translation",
+            "tr.src.placeholder": "Paste or type Chinese or English text, then press ⌘↩ — or paste (⌘V) / drop an image",
+            "tr.btn.translate": "Translate",
+            "tr.btn.stop": "Stop",
+            "tr.btn.clear": "Clear",
+            "tr.btn.copy": "Copy translation",
+            "tr.status.loading": "Loading the translation model (a few seconds the first time)…",
+            "tr.status.progress": "Translating… {done}/{total}",
+            "tr.status.done": "Done in {secs:.1f} s",
+            "tr.status.stopped": "Stopped",
+            "tr.status.nothing": "Already in the target language — nothing to translate",
+            "tr.status.failed": "Translation failed: {err}",
+            "tr.copied": "Translation copied",
+            "tr.status.ocr": "Reading text from the image…",
+            "tr.status.ocr_empty": "No text found in the image",
+            "tr.status.ocr_done": "Image text read; press Translate when the current run ends",
+            "tr.img.tip": "Click to view",
+            "tr.img.remove": "Remove image (and its recognised text)",
+            "tr.img.preview": "Image {i} / {n}",
+            "tr.img.queued": "Waiting",
+            "tr.img.ocr": "Reading…",
+            "tr.img.empty": "No text",
+            "tr.img.failed": "Failed",
+            "tr.status.ocr_failed": "Couldn't read the image: {err}",
             "rec.title.idle": "Start Recording",
             "rec.title.recording": "Recording…",
             "rec.subtitle.idle": "Captures both system audio (speakers) and microphone by default.",
@@ -13628,12 +16306,21 @@ def _cmd_ui_body(args, cfg):
             "cal.menu.manual": "✎ Name it manually…",
             "cal.menu.clear": "✕ Don't link",
             "cal.menu.refresh": "⟳ Reload",
+            "cal.menu.refresh_at": "⟳ Reload (last read {at})",
+            "cal.menu.refreshing": "⟳ Reloading…",
+            "cal.sub.refreshing": "⟳ Reloading the calendar… (list read at {at})",
+            "cal.refreshed_title": "Calendar updated",
+            "cal.refreshed_body": "{n} events, read at {at}",
+            "cal.refreshed_changes": " ({added} added, {removed} removed)",
+            "cal.refreshed_same": " (no changes)",
             "cal.menu.now_suffix": " (now)",
             "cal.menu.apply_fmt": "✓ Rename this recording to \u300c{name}\u300d",
             "cal.applied_title": "Renamed",
             "ctx.rename_from_calendar": "Rename from that day's calendar…",
             "ctx.cal_loading_title": "Reading calendar",
             "ctx.cal_loading_body": "Loading {day} from the calendar…",
+            "ctx.cal_reload": "↻ Reload that day's calendar…",
+            "ctx.cal_reload_at": "↻ Reload that day's calendar… (last read {at})",
             "ctx.cal_no_events": "Nothing on the calendar for {day}",
             "ctx.cal_pick_title": "Pick a calendar event",
             "ctx.cal_pick_prompt": "This recording started at {ts}; best matches first:",
@@ -13677,31 +16364,38 @@ def _cmd_ui_body(args, cfg):
             "cfg.set.opt.p.codex_proxy": "Codex (proxy, codex -p proxy)",
             "cfg.set.opt.p.codex_personal": "Codex (personal account)",
             "cfg.set.opt.p.none": "None — report the error",
+            "cfg.set.engine": "Transcription engine",
+            "cfg.set.engine.desc": "The model that turns the recording into text after it stops. Auto uses SenseVoice on the GPU on Apple silicon and SenseVoice on the CPU elsewhere. Measured on a 58-minute meeting: SenseVoice GPU about 1 minute and 2.3 GB of memory, FunASR about 4.5 minutes and 5.3 GB; after LLM polish SenseVoice is more accurate. SenseVoice ignores hotwords.",
+            "cfg.set.opt.stt.auto": "Auto (recommended)",
+            "cfg.set.opt.stt.sensevoice_mlx": "SenseVoice (GPU, Apple silicon only)",
+            "cfg.set.opt.stt.sensevoice": "SenseVoice (CPU)",
+            "cfg.set.opt.stt.funasr": "FunASR (hotwords, slower)",
             "cfg.set.spk": "Identify speakers",
-            "cfg.set.spk.desc": "Labels the transcript [Speaker N] so the notes know who said what. Cost: long recordings can't be split for parallel transcription, so it is several times slower",
+            "cfg.set.spk.desc": "Tags every transcript line [Speaker N] with cam++ voice prints (~28 MB); polish swaps the numbers for names from the calendar attendees, so the notes know who said what. About 1 extra minute per meeting, and polish waits until transcription has finished",
+            "cfg.set.asr_en": "Recognizer for English meetings",
+            "cfg.set.asr_en.desc": "Nemotron EN is English-only, Nemotron 3.5 multilingual; the number is the chunk size — smaller shows words sooner and costs more CPU. Measured English WER: EN 560ms 1.4 %, 3.5 320ms 2.3 %, words within 0.15 s of each other.",
+            "cfg.set.asr_zh": "Recognizer for Chinese meetings",
+            "cfg.set.asr_zh.desc": "Paraformer stutters little and keeps English terms; Zipformer 2025 is more accurate on Chinese but loses most English words.",
+            "cfg.set.asr_other": "Recognizer for other languages",
+            "cfg.set.asr_other.desc": "Japanese, Korean, French, German and about 30 more. Recognition and translation only; translation needs the HY-MT engine.",
             "cfg.set.mt": "Translation engine",
             "cfg.set.mt.desc": "Only used when the caption panel's Translate is not Off.",
-            "cfg.set.opt.mt.hymt": "HY-MT 1.5 1.8B (recommended)",
-            "cfg.set.opt.mt.qwen": "Qwen 2.5 1.5B",
-            "cfg.set.opt.mt.nllb": "NLLB-200 600M",
+            "cfg.set.opt.mt.hymt": "Hy-MT3 1.8B (recommended, default)",
             "cfg.set.opt.mt.marian": "opus-mt",
-            "cfg.set.mt.about.hymt": "Tencent's dedicated translation model; accurate, complete zh↔en. ~1.1 GB, ~1 s per line. Falls back to opus-mt if it fails to load.",
-            "cfg.set.mt.about.qwen": "General small model. In Chinese meetings it also fixes misheard words while translating, but it translates English poorly (often echoes it back) — don't use it for English meetings. ~1 GB, ~1.8 s per line. Falls back to opus-mt if it fails to load.",
-            "cfg.set.mt.about.nllb": "Meta's multilingual translation model; keeps some domain terms better. ~2.4 GB, ~1 s per line.",
+            "cfg.set.mt.about.hymt": "Tencent's dedicated translation model; faithful, complete zh↔en that rarely drops or invents content. ~1.35 GB, ~1 s per line. Falls back to opus-mt if it fails to load.",
             "cfg.set.mt.about.marian": "Fastest and smallest (~0.6 GB), but often translates only the first half of a long line.",
             "cfg.set.capnow": "Current captions",
             "cfg.set.capnow.text": "Recognition: {lang} ({asr}) · Translation: {mt}",
             "cfg.set.capnow.hint": "Switch the recognition language and translation in the caption panel on the recording page.",
             "cfg.set.capnow.lang.zh": "Chinese",
             "cfg.set.capnow.lang.en": "English",
-            "cfg.set.capnow.asr.zh": "streaming Paraformer zh/en, ~230 MB",
-            "cfg.set.capnow.asr.en": "NVIDIA Nemotron 0.6B, ~630 MB",
+            "cfg.set.capnow.asr": "{model}, ~{size}",
             "cfg.set.capnow.mt.off": "off (no translation model loaded)",
             "cfg.set.capnow.mt.on": "into {target} with {engine}",
-            "cfg.set.refine": "Re-check Chinese captions",
-            "cfg.set.refine.desc": "Chinese recognition only: re-recognises each line with the offline paraformer-large (shared with transcription) — more accurate, more CPU.",
+            "cfg.set.refine": "Re-check captions",
+            "cfg.set.refine.desc": "Re-recognises each finished line with the offline SenseVoice (~230 MB) — more accurate, more CPU. Chinese lines are replaced; English lines only get truncated words completed and ordinary words corrected, while names, acronyms and hotwords keep their spelling.",
             "cfg.set.speaker": "Speaker tags in captions",
-            "cfg.set.speaker.desc": "Tags each line [Speaker N] using the cam++ voice-print model (~27 MB).",
+            "cfg.set.speaker.desc": "Tags each line [Speaker N] using the cam++ voice-print model (~28 MB), regrouping the whole session every 3 minutes to fix earlier mislabels.",
             "cfg.set.review": "LLM caption review",
             "cfg.set.review.desc": "Every two new lines, the last five go to the model chosen for Polish transcript to fix misheard terms. The only caption step that goes online; turn it off to keep captions fully local.",
             "cfg.set.hotwords": "Learn hotwords automatically",
@@ -13811,6 +16505,11 @@ def _cmd_ui_body(args, cfg):
             "ctx.confirm_no": "Cancel",
             "ctx.delete_blocked_title": "Can't delete",
             "ctx.delete_blocked_msg": "A pipeline is running on this meeting. Wait for it to finish, then try again.",
+            "ctx.delete_audio": "Delete recording only…",
+            "ctx.delete_audio_title": "Delete the recording of “{name}”?",
+            "ctx.delete_audio_confirm": "The audio file ({size}) will be deleted. This can’t be undone. Transcripts and summaries are kept and can still be used to generate summaries, but the meeting can no longer be re-transcribed.",
+            "ctx.delete_audio_btn": "Delete recording",
+            "ctx.delete_audio_done": "Recording deleted, {size} freed",
             "ctx.rename_failed_title": "Rename failed",
             "ctx.rename_failed_format": "Filename does not match the <timestamp>[.<name>] pattern; can't rename.",
             "ctx.rename_failed_collision": "Target filename already exists or can't be renamed. Try a different name.",
@@ -14178,7 +16877,7 @@ def _cmd_ui_body(args, cfg):
         the offline models — otherwise the bar sits at 5 % for minutes while
         ~2 GB downloads, which reads as a hang. Empty when nothing to say."""
         raw_txt = audio.with_name(audio.stem + ".raw.txt")
-        if raw_txt.exists():
+        if raw_txt.exists() or not audio.exists():
             return ""
         try:
             missing = _models_missing_for_transcription(cfg)
@@ -14227,6 +16926,8 @@ def _cmd_ui_body(args, cfg):
             # Always start uncancelled — clear leftover state from a
             # previous (cancelled / completed) run.
             _PIPELINE_CANCEL.clear()
+            global _llm_last_failure
+            _llm_last_failure = None
 
         def cancel(self):
             """Request termination from any thread. Safe to call multiple
@@ -14236,7 +16937,7 @@ def _cmd_ui_body(args, cfg):
             _pipeline_kill_popens()
 
         def run(self):
-            tp = self.cfg.get("transcribe_provider", "funasr")
+            tp = self.cfg.get("transcribe_provider", "auto")
             pp = self.cfg.get("polish_provider", "codex_proxy")
             np_ = self.cfg.get("meeting_notes_provider", "codex_proxy")
             # Surface provider fallbacks in the run log. Assigning the bound
@@ -14251,7 +16952,10 @@ def _cmd_ui_body(args, cfg):
                 polish_path = audio_path.with_name(audio_path.stem + ".polish.txt")
 
                 self.progress.emit(5)
-                need_transcribe = not raw_txt.exists()
+                # A recording whose audio was deleted (仅删除录音文件) runs
+                # from its surviving transcript — there is nothing to
+                # transcribe, and trying would fail on the missing WAV.
+                need_transcribe = not raw_txt.exists() and audio_path.exists()
                 need_polish = not polish_path.exists()
 
                 # Calendar linkage, when this recording has a `.meta.json`:
@@ -14297,48 +17001,68 @@ def _cmd_ui_body(args, cfg):
                     self.done.emit(str(polish_path))
                     return
 
-                if need_transcribe and need_polish:
-                    raw, polished = transcribe_and_polish(
-                        audio_path, tp, pp, self.cfg, self.mode,
-                        on_progress=_on_pct, roster=roster)
-                    _pipeline_check_cancelled()
-                    raw_txt.write_text(raw, encoding="utf-8")
-                    polish_path.write_text(polished, encoding="utf-8")
-                elif need_transcribe:
-                    self.log.emit(f"[校对] 检测到 {polish_path.name}，跳过校对")
-                    raw = transcribe(audio_path, tp, self.cfg, on_progress=_on_pct)
-                    _pipeline_check_cancelled()
-                    raw_txt.write_text(raw, encoding="utf-8")
-                    polished = polish_path.read_text(encoding="utf-8")
-                elif need_polish:
-                    self.log.emit(f"[转写] 检测到 {raw_txt.name}，跳过转写")
-                    raw = raw_txt.read_text(encoding="utf-8")
-                    polished = polish_transcript(raw, pp, self.cfg, self.mode, roster)
-                    _pipeline_check_cancelled()
-                    polish_path.write_text(polished, encoding="utf-8")
-                else:
-                    self.log.emit(f"[转写] 检测到 {raw_txt.name}，跳过转写")
-                    self.log.emit(f"[校对] 检测到 {polish_path.name}，跳过校对")
-                    polished = polish_path.read_text(encoding="utf-8")
+                goal = self.goal
 
+                def _notes(text: str) -> str:
+                    if goal is not None:
+                        return generate_goal_notes(text, np_, self.cfg, goal,
+                                                   background=background, roster=roster,
+                                                   meeting=_meeting_brief(audio_path))
+                    return generate_notes(text, np_, self.cfg, self.mode,
+                                          background=background, roster=roster,
+                                          meeting=_meeting_brief(audio_path))
+
+                # Notes start from the raw transcript as soon as STT ends,
+                # concurrently with the polish tail (see _EarlyNotes); only
+                # when polish actually runs this time.
+                early = _EarlyNotes(_notes, self.cfg, notify=self.log.emit)
+                try:
+                    if need_transcribe and need_polish:
+                        raw, polished = transcribe_and_polish(
+                            audio_path, tp, pp, self.cfg, self.mode,
+                            on_progress=_on_pct, roster=roster,
+                            on_raw_ready=early.start)
+                        _pipeline_check_cancelled()
+                        raw_txt.write_text(raw, encoding="utf-8")
+                        polish_path.write_text(polished, encoding="utf-8")
+                    elif need_transcribe:
+                        self.log.emit(f"[校对] 检测到 {polish_path.name}，跳过校对")
+                        raw = transcribe(audio_path, tp, self.cfg, on_progress=_on_pct)
+                        _pipeline_check_cancelled()
+                        raw_txt.write_text(raw, encoding="utf-8")
+                        polished = polish_path.read_text(encoding="utf-8")
+                    elif need_polish:
+                        self.log.emit(f"[转写] 检测到 {raw_txt.name}，跳过转写")
+                        raw = raw_txt.read_text(encoding="utf-8")
+                        early.start(raw)
+                        polished = polish_transcript(raw, pp, self.cfg, self.mode, roster)
+                        _pipeline_check_cancelled()
+                        polish_path.write_text(polished, encoding="utf-8")
+                    else:
+                        self.log.emit(f"[转写] 检测到 {raw_txt.name}，跳过转写")
+                        self.log.emit(f"[校对] 检测到 {polish_path.name}，跳过校对")
+                        polished = polish_path.read_text(encoding="utf-8")
+
+                    _pipeline_check_cancelled()
+                    self.progress.emit(85)
+                    notes = early.result()
+                except BaseException:
+                    early.abandon()
+                    raise
+                if notes is None:
+                    if goal is not None:
+                        self.log.emit(f"[目标] {goal.get('name', '')} 生成中...")
+                    else:
+                        self.log.emit("[纪要] 生成中...")
+                    notes = _notes(polished)
                 _pipeline_check_cancelled()
-                self.progress.emit(85)
-                if self.goal is not None:
-                    self.log.emit(f"[目标] {self.goal.get('name', '')} 生成中...")
-                    notes = generate_goal_notes(polished, np_, self.cfg, self.goal,
-                                                background=background, roster=roster)
-                    _pipeline_check_cancelled()
-                    note_path = save_goal_output(notes, audio_path, self.goal)
+                if goal is not None:
+                    note_path = save_goal_output(notes, audio_path, goal)
                 else:
-                    self.log.emit("[纪要] 生成中...")
-                    notes = generate_notes(polished, np_, self.cfg, self.mode,
-                                           background=background, roster=roster)
-                    _pipeline_check_cancelled()
                     note_path = save_minutes(notes, audio_path, self.mode)
-                added_hw = _auto_update_hotwords(polished, np_, self.cfg)
-                if added_hw:
-                    self.log.emit(f"[热词] 新增 {len(added_hw)} 个："
-                                  f"{' '.join(added_hw)}（下次录音生效）")
+                # Hotwords only help the NEXT recording: update them in the
+                # background instead of holding the result back (~19 s).
+                _auto_update_hotwords_async(polished, np_, self.cfg)
                 self.progress.emit(100)
                 self.done.emit(str(note_path))
             except _PipelineCancelled:
@@ -14360,7 +17084,10 @@ def _cmd_ui_body(args, cfg):
                     self.cancelled.emit()
                 else:
                     _log("ERR", f"Qt pipeline SystemExit({e.code})")
-                    self.failed.emit(f"SystemExit: {e.code}")
+                    # `_llm_run` exits after every provider failed; say why
+                    # instead of the bare exit code (the full text is in the
+                    # daily log).
+                    self.failed.emit(_llm_last_failure or f"SystemExit: {e.code}")
             except Exception as e:
                 import traceback
                 tb = traceback.format_exc()
@@ -14673,6 +17400,9 @@ def _cmd_ui_body(args, cfg):
             # (and its opportunistic translation).
             self._caption_rows: list = []
             self._caption_partial = ""
+            # Paragraph-layout log state (`_log_caption_layout`).
+            self._caption_ui_events: list = []
+            self._caption_ui_heads: set = set()
             self._caption_partial_en = ""
             _lc_cfg = cfg.get("live_captions") or {}
             self._caption_merge_gap = max(0, int(
@@ -14682,7 +17412,9 @@ def _cmd_ui_body(args, cfg):
             # and never reached the call site, so a speaker's block was cut
             # every ~2 short sentences regardless of configuration.
             self._caption_merge_max_chars = max(40, int(
-                _lc_cfg.get("merge_max_chars", 800)))
+                _lc_cfg.get("merge_max_chars", 1600)))
+            self._caption_para_sentences = max(0, int(
+                _lc_cfg.get("paragraph_max_sentences", 8)))
             # Scroll-back retention for the caption panel: primarily a TIME
             # window (history_minutes), with history_max as a memory backstop
             # for pathological cadence. Older rows drop from the panel;
@@ -14724,11 +17456,15 @@ def _cmd_ui_body(args, cfg):
             self._cal_forced: bool = False
             self._build_ui()
             # Needs caption_view, so it is created after _build_ui().
-            self._caption_renderer = _CaptionDocRenderer(self.caption_view)
+            self._caption_renderer = _CaptionDocRenderer(
+                self.caption_view, follow_ui=True)
             self._wire()
             self._sync_caption_enabled_to_state()
             self._render_captions()
             self._refresh_action_buttons()
+            # The buttons read the disk on every refresh; this makes a file
+            # renamed / deleted outside the app trigger one.
+            self._dir_watch = _watch_recordings_dir(self, self._refresh_action_buttons)
             # Startup: show the output device's CURRENT volume and leave it
             # alone. It used to mute the device and park the slider at 0%,
             # which silenced whatever the user was already listening to the
@@ -15077,8 +17813,12 @@ def _cmd_ui_body(args, cfg):
             self._i18n(self._caption_lang_label, "rec.captions.lang_label")
             cap_header.addWidget(self._caption_lang_label)
             self.caption_lang = ComboBox(self)
-            for code, text in (("en", "English"), ("zh", "中文")):
-                self.caption_lang.addItem(text, userData=code)
+            # en / zh first (full pipeline), then the languages Nemotron 3.5
+            # recognizes, each in its own name like the translate dropdown's
+            # 中文 / English — so a UI-language switch needs no relabel.
+            for code in _CAPTION_LANGUAGES:
+                self.caption_lang.addItem(
+                    _caption_language_label(code, "native"), userData=code)
             self.caption_lang.setCurrentIndex(
                 self.caption_lang.findData(_caption_language(lc_cfg)))
             cap_header.addWidget(self.caption_lang)
@@ -15224,18 +17964,31 @@ def _cmd_ui_body(args, cfg):
 
         def _on_caption_event(self, ev: dict):
             t = ev.get("type")
+            if t in ("final", "refined", "speaker"):
+                # Context for `_log_caption_layout`: what changed since the
+                # last paint (partials and translations never move a break).
+                self._caption_ui_events.append(f"{t}:{ev.get('id')}")
+                del self._caption_ui_events[:-24]
             if t == "partial":
                 # Patches only the last group (see _caption_groups_html).
                 self._caption_partial = ev.get("text", "")
             elif t == "partial_translation":
                 self._caption_partial_en = ev.get("text", "")
             elif t == "final":
+                # The in-flight translation stays on screen as this line's
+                # provisional one until the final translation lands (~0.5 s).
+                # Blanking it to 「…」 in between made the translation line
+                # vanish and come back on every sentence — the pane jumped.
+                # Finished sentences are cached by the MT worker, so the final
+                # translation usually matches it except for the last clause.
+                prov = self._caption_partial_en
                 self._caption_partial = ""
                 self._caption_partial_en = ""
                 self._caption_rows.append(
                     {"id": ev.get("id"), "src": ev.get("text", ""),
-                     "dst": "", "t": time.time(), "role": ev.get("role"),
-                     "speaker": None, "side": None})
+                     "dst": "", "dst_prov": prov, "t": time.time(),
+                     "role": ev.get("role"), "speaker": None, "side": None,
+                     "speaker_pending": bool(ev.get("speaker_pending"))})
                 _prune_caption_rows(
                     self._caption_rows, time.time(),
                     self._caption_history_secs, self._caption_row_cap)
@@ -15243,9 +17996,13 @@ def _cmd_ui_body(args, cfg):
                 for row in reversed(self._caption_rows):
                     if row["id"] == ev.get("id"):
                         row["src"] = ev.get("text", row["src"])
-                        # Old translation no longer matches the refined
-                        # source — show "…" until the re-translation lands.
+                        # Keep showing the old translation until the
+                        # re-translation lands, rather than collapsing the
+                        # line to 「…」 and growing it back.
+                        if row["dst"]:
+                            row["dst_prov"] = row["dst"]
                         row["dst"] = ""
+                        row["dst_units"] = None
                         break
             elif t == "translation":
                 for row in reversed(self._caption_rows):
@@ -15253,6 +18010,9 @@ def _cmd_ui_body(args, cfg):
                         # None = deliberately untranslated (no "…" placeholder).
                         row["dst"] = (None if ev.get("skipped")
                                       else ev.get("text", ""))
+                        # Per-sentence pairs: lets a paragraph break inside
+                        # this line split its translation at the same place.
+                        row["dst_units"] = ev.get("units")
                         break
             elif t == "speaker":
                 # Voice print beats the channel-energy guess: it arrives
@@ -15262,6 +18022,7 @@ def _cmd_ui_body(args, cfg):
                     if row["id"] == ev.get("id"):
                         row["speaker"] = ev.get("speaker")
                         row["side"] = ev.get("side")
+                        row["speaker_pending"] = False
                         break
             elif t == "status":
                 self._caption_status_key = (
@@ -15320,6 +18081,39 @@ def _cmd_ui_body(args, cfg):
             self._caption_render_pending = False
             self._render_captions()
 
+        def _log_caption_layout(self, paras) -> None:
+            """Log every paragraph that opens or merges back, with the events
+            that caused it — what the pane looked like is otherwise lost.
+
+            `[CAPTION-UI] para+` names the rule that opened the paragraph
+            (`_caption_paragraphs`; `@k` = it opens at sentence piece k of
+            that line); `para-` is the flash-then-revert case: a paragraph
+            head that is no longer one. Both carry the caption events since
+            the previous paint."""
+            events = self._caption_ui_events
+            self._caption_ui_events = []
+            heads = {(ps[0]["row"].get("id"), ps[0]["k"]): (i, why)
+                     for i, (why, ps) in enumerate(paras)}
+            prev = self._caption_ui_heads
+            self._caption_ui_heads = set(heads)
+            if not paras:
+                return
+            # Rows pruned off the front take their heads with them: not a merge.
+            oldest = self._caption_rows[0].get("id") if self._caption_rows else None
+            trig = " ".join(events[-12:]) or "-"
+            for (sid, k), (i, why) in heads.items():
+                if (sid, k) in prev or i == 0:
+                    continue
+                before = paras[i - 1][1]
+                _log("CAPTION-UI", f"para+ seg={sid}@{k} after seg="
+                                   f"{before[0]['row'].get('id')}..{before[-1]['row'].get('id')} "
+                                   f"why={why} events=[{trig}]")
+            for sid, k in sorted(prev - set(heads), key=lambda h: (h[0] or 0, h[1])):
+                if oldest is not None and sid is not None and sid < oldest:
+                    continue
+                _log("CAPTION-UI", f"para- seg={sid}@{k} no longer opens a "
+                                   f"paragraph events=[{trig}]")
+
         def _render_captions(self):
             groups = []
             # Display-layer paragraph merging: rapid-fire short finals show
@@ -15327,11 +18121,18 @@ def _cmd_ui_body(args, cfg):
             # One entry per group, each exactly two paragraphs — the unit
             # `_CaptionDocRenderer` diffs and patches, so a new line touches
             # only the tail no matter how long the retained history is.
-            for group in _group_caption_rows(
-                    self._caption_rows, self._caption_merge_gap,
-                    self._caption_merge_max_chars):
-                src = _join_caption_texts([r["src"] for r in group])
-                dsts = [r["dst"] for r in group]
+            paras = _caption_paragraphs(
+                self._caption_rows, self._caption_merge_gap,
+                self._caption_merge_max_chars,
+                self._caption_para_sentences)
+            self._log_caption_layout(paras)
+            for _why, pieces in paras:
+                src = _join_caption_texts([p["src"] for p in pieces])
+                # "" = translation pending: show the provisional one if any.
+                # None (skipped, or a later sentence of a line translated as
+                # a whole) shows nothing.
+                dsts = [p["dst"] if p["dst"] != "" else p["prov"]
+                        for p in pieces]
                 dst = _join_caption_texts([d for d in dsts if d])
                 waiting = any(d == "" for d in dsts)
                 if dst and waiting:
@@ -15340,7 +18141,7 @@ def _cmd_ui_body(args, cfg):
                     dst = None   # nothing to translate: no placeholder line
                 # Speaker tag: mic = me, system audio = the other side. None
                 # when the engine can't attribute (single active source).
-                head = group[0]
+                head = pieces[0]["row"]
                 role, speaker = head.get("role"), head.get("speaker")
                 label, colour = "", "#e0782c"
                 if speaker is not None:
@@ -15371,12 +18172,17 @@ def _cmd_ui_body(args, cfg):
                 _t("rec.captions.idle_sub" if on else "rec.captions.disabled_sub"))
             self._cap_empty.setVisible(
                 not groups_html and not self._caption_partial)
+            t_paint = time.perf_counter()
             mode = self._caption_renderer.render(groups_html, "")
+            paint = time.perf_counter() - t_paint
+            if paint >= 0.1:
+                _log("CAPTION-UI", f"slow paint {paint * 1000:.0f}ms "
+                                   f"path={mode} groups={len(groups_html)}")
             # A "full" path means the incremental bookkeeping bailed out — fine
             # occasionally (first paint, language toggle, history eviction),
             # but a steady stream of them means every caption event is paying
             # a whole-document re-layout again.
-            if mode == "full" and len(groups_html) > 200:
+            if mode == "full" and len(groups_html) > 2:
                 _log("CAPTION", f"caption pane full re-render "
                                 f"({len(groups_html)} groups)")
 
@@ -15462,6 +18268,11 @@ def _cmd_ui_body(args, cfg):
             return self._cal_selected.title if self._cal_selected else ""
 
         def _render_cal_chip(self):
+            self._cal_sub.setText("")
+            self._render_cal_chip_body()
+            self._cal_show_refreshing()
+
+        def _render_cal_chip_body(self):
             # Always present, even when the feature is off. Hiding the row
             # entirely saved a row of vertical space and cost the feature all
             # of its discoverability — with calendar.enabled defaulting to
@@ -15522,6 +18333,18 @@ def _cmd_ui_body(args, cfg):
             if bits:
                 self._cal_sub.setText(" · ".join(bits))
                 self._cal_sub.setVisible(True)
+
+        def _cal_show_refreshing(self):
+            """While a reload runs behind a list already on screen, say so on
+            the sub-line — the chip itself keeps the usable list (see above),
+            so without this a click on 重新读取 looked like it did nothing."""
+            if not (self._cal_loading and self._cal_events and self._cal_enabled
+                    and not self._cal_manual):
+                return
+            at = _fmt_fetched_at(_calendar_fetched_at(
+                self._cal_day or datetime.now().strftime("%Y-%m-%d")))
+            self._cal_sub.setText(_t("cal.sub.refreshing", at=at or "—"))
+            self._cal_sub.setVisible(True)
 
         def _cal_error_message(self) -> str:
             """The error line, with the usage-limit reset time when we have it."""
@@ -15620,6 +18443,8 @@ def _cmd_ui_body(args, cfg):
                         parent=self.window(), position=InfoBarPosition.TOP,
                         duration=8000)
                 return
+            announce = self._cal_forced and not err
+            added, removed = _calendar_list_diff(self._cal_events, events or [])
             self._cal_forced = False
             self._cal_stale = False
             self._cal_events = events or []
@@ -15632,6 +18457,15 @@ def _cmd_ui_body(args, cfg):
                 self._cal_selected = _pick_current_event(
                     self._cal_events, window_min=self._cal_window_min)
             self._render_cal_chip()
+            if announce:
+                at = _fmt_fetched_at(_calendar_fetched_at(self._cal_day))
+                body = _t("cal.refreshed_body", n=len(self._cal_events),
+                          at=at or datetime.now().strftime("%H:%M"))
+                body += (_t("cal.refreshed_changes", added=added, removed=removed)
+                         if added or removed else _t("cal.refreshed_same"))
+                InfoBar.success(title=_t("cal.refreshed_title"), content=body,
+                                parent=self.window(),
+                                position=InfoBarPosition.TOP, duration=4000)
 
         def _on_cal_clicked(self):
             if self._current_status != "idle":
@@ -15694,7 +18528,15 @@ def _cmd_ui_body(args, cfg):
                 menu.addAction(act_apply)
             act_manual = QAction(_t("cal.menu.manual"), menu)
             act_clear = QAction(_t("cal.menu.clear"), menu)
-            act_reload = QAction(_t("cal.menu.refresh"), menu)
+            if self._cal_loading:
+                act_reload = QAction(_t("cal.menu.refreshing"), menu)
+                act_reload.setEnabled(False)
+            else:
+                at = _fmt_fetched_at(_calendar_fetched_at(
+                    datetime.now().strftime("%Y-%m-%d")))
+                act_reload = QAction(
+                    _t("cal.menu.refresh_at", at=at) if at
+                    else _t("cal.menu.refresh"), menu)
             for a in ((act_manual, act_clear) if failed
                       else (act_manual, act_clear, act_reload)):
                 menu.addAction(a)
@@ -15891,7 +18733,6 @@ def _cmd_ui_body(args, cfg):
                                 isClosable=True, position=InfoBarPosition.TOP,
                                 duration=15000, parent=self)
 
-            RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             # Name the file from the linked calendar event up front, so the
             # whole sibling set (.raw.txt / .polish.txt / .<mode>.md /
@@ -15899,10 +18740,10 @@ def _cmd_ui_body(args, cfg):
             # rename cascade. Falls back to the bare timestamp — the linkage
             # failing must not change how recording behaves.
             custom = _sanitize_meeting_custom_name(self._cal_selected_name())
-            audio_path = RECORDINGS_DIR / (f"{ts}.{custom}.wav" if custom
-                                           else f"{ts}.wav")
+            audio_path = _new_recording_path(
+                RECORDINGS_DIR, f"{ts}.{custom}" if custom else ts)
             if audio_path.exists():          # same title twice in one second
-                audio_path = RECORDINGS_DIR / f"{ts}.wav"
+                audio_path = _new_recording_path(RECORDINGS_DIR, ts)
 
             self._vol_device = plan.restore_output_name
             # Fresh caption session: clear the transcript pane and hand the
@@ -15910,6 +18751,8 @@ def _cmd_ui_body(args, cfg):
             self._caption_rows = []
             self._caption_partial = ""
             self._caption_partial_en = ""
+            self._caption_ui_events = []
+            self._caption_ui_heads = set()
             # The renderer's committed-HTML bookkeeping must forget the old
             # session, or the next render would diff against a document that
             # is about to be replaced.
@@ -16165,6 +19008,8 @@ def _cmd_ui_body(args, cfg):
             thread.finished.connect(thread.deleteLater)
             self._pipeline_worker = worker
             self._pipeline_thread = thread
+            self._pipeline_target = _pipeline_key(target)
+            _BUSY_PIPELINE_WAVS.add(self._pipeline_target)
             thread.start()
 
         def _on_pipeline_done(self, path_str: str):
@@ -16198,6 +19043,8 @@ def _cmd_ui_body(args, cfg):
             self.log_view.setVisible(False)
 
         def _reset_after_pipeline(self):
+            _BUSY_PIPELINE_WAVS.discard(getattr(self, "_pipeline_target", None))
+            self._pipeline_target = None
             self.progress_bar.setVisible(False)
             self.cancel_btn.setVisible(False)
             # Re-arm the cancel button in case `_on_cancel_pipeline` had
@@ -16412,6 +19259,7 @@ def _cmd_ui_body(args, cfg):
             super().__init__(parent)
             self.setObjectName("historyInterface")
             self._current: "dict | None" = None
+            self._last_scan: "list[dict] | None" = None
             # One calendar-rename lookup at a time — the menu item disables
             # itself while one is in flight so a double right-click can't
             # queue two ~20 s calls.
@@ -16429,6 +19277,53 @@ def _cmd_ui_body(args, cfg):
             self._build_ui()
             self._wire()
             self.refresh()
+            self._dir_watch = _watch_recordings_dir(self, self._sync_from_disk)
+
+        def showEvent(self, ev):
+            super().showEvent(ev)
+            # Covers anything the directory watch could not see (a watch
+            # dropped while the view was hidden, a volume remount).
+            self._sync_from_disk()
+
+        def _sync_from_disk(self):
+            """Rescan RECORDINGS_DIR and bring the list, the detail pane and
+            the action buttons back in line with what is actually on disk.
+
+            `_current` is a snapshot from the scan that built the list, so
+            without this a file renamed or deleted outside the app left its
+            button on 「打开」 pointing at a path that no longer exists."""
+            scan = _list_recordings()
+            prev = self._current
+            if scan != self._last_scan:
+                # Rebuilding the list resets its scroll position, so only
+                # when something on disk actually changed — this also runs
+                # on every action-button click and every tab switch.
+                self.refresh(scan)
+                if prev is not None:
+                    for i in range(self.list_w.count()):
+                        d = self.list_w.item(i).data(Qt.ItemDataRole.UserRole)
+                        if d and d["stem"] == prev["stem"]:
+                            self.list_w.setCurrentRow(i)
+                            break
+            if prev is None:
+                return
+            fresh = next((m for m in scan if m["stem"] == prev["stem"]), None)
+            if fresh is None:
+                # The meeting itself is gone (deleted, or renamed outside
+                # the app so its stem changed): drop the stale detail.
+                self._clear_detail()
+            elif fresh != prev:
+                self._show_detail(fresh)
+
+        def _clear_detail(self):
+            self._current = None
+            self.detail_title.setText(_t("hist.default_title"))
+            self.body_browser.setPlainText("")
+            for b in (self.h_transcribe_btn, self.h_notes_btn,
+                      self.h_interview_btn, self.h_sharing_btn,
+                      self.h_goal_btn):
+                b.setEnabled(False)
+            self._refresh_h_action_buttons()
 
         def _i18n(self, widget, key, attr="setText"):
             def update():
@@ -16752,6 +19647,7 @@ def _cmd_ui_body(args, cfg):
         # already exists for `self._current`, just open it; otherwise kick
         # off the pipeline (transcribe-only / meeting / interview).
         def _on_h_transcribe_clicked(self):
+            self._sync_from_disk()
             m = self._current
             if not m:
                 return
@@ -16762,6 +19658,7 @@ def _cmd_ui_body(args, cfg):
                 self._start_pipeline(transcribe_only=True)
 
         def _on_h_meeting_clicked(self):
+            self._sync_from_disk()
             m = self._current
             if not m:
                 return
@@ -16779,6 +19676,7 @@ def _cmd_ui_body(args, cfg):
                 self._start_pipeline(mode="meeting")
 
         def _on_h_interview_clicked(self):
+            self._sync_from_disk()
             m = self._current
             if not m:
                 return
@@ -16789,6 +19687,7 @@ def _cmd_ui_body(args, cfg):
                 self._start_pipeline(mode="interview")
 
         def _on_h_sharing_clicked(self):
+            self._sync_from_disk()
             m = self._current
             if not m:
                 return
@@ -16799,25 +19698,30 @@ def _cmd_ui_body(args, cfg):
                 self._start_pipeline(mode="sharing")
 
         def _on_h_goal_clicked(self):
+            self._sync_from_disk()
             m = self._current
             if not m:
                 return
-            audio = m["wav_path"] if m.get("audio_exists", True) else None
             # Outputs come from the scan, so they still open after the audio
-            # itself was deleted; generating needs the audio.
+            # itself was deleted; generating needs the audio or a transcript.
             paths = {gid: p for gid, p in (m.get("goal_paths") or {}).items()}
             _popup_goal_menu(
                 self, self.h_goal_btn, m["wav_path"],
-                can_run=self._pipeline_thread is None and audio is not None,
+                can_run=self._pipeline_thread is None and _pipeline_can_run(m),
                 goal_paths=paths,
                 on_run=lambda g: self._start_pipeline(goal=g))
 
-        def refresh(self):
+        def refresh(self, scan: "list[dict] | None" = None):
             self.list_w.clear()
             q = (self.search.text() or "").strip().lower()
             mode = self._filter_mode  # 'all' | 'done' | 'stt_only' | 'pending'
             shown = 0
-            for m in _list_recordings():
+            if scan is None:
+                scan = _list_recordings()
+            # What the list was built from; `_sync_from_disk` compares a new
+            # scan against it to decide whether anything changed.
+            self._last_scan = scan
+            for m in scan:
                 # Filter by tab
                 if mode == "done":
                     if not (m["has_md"]):
@@ -16887,11 +19791,11 @@ def _cmd_ui_body(args, cfg):
             # Now that a meeting is selected, the pipeline buttons are
             # actionable (unless one is already running).
             running = self._pipeline_thread is not None
-            audio_exists = m.get("audio_exists", True)
+            can_generate = _pipeline_can_run(m)
             for b in (self.h_transcribe_btn, self.h_notes_btn,
                       self.h_interview_btn, self.h_sharing_btn,
                       self.h_goal_btn):
-                b.setEnabled(not running and (audio_exists or self._button_opens_existing(b, m)))
+                b.setEnabled(not running and (can_generate or self._button_opens_existing(b, m)))
             # Refresh "generate / open" label + style for the new selection.
             self._refresh_h_action_buttons()
 
@@ -17051,16 +19955,30 @@ def _cmd_ui_body(args, cfg):
         #
         # The recording's timestamp — not "today" — decides which day is
         # fetched, so a meeting recorded last Tuesday still resolves.
+        #
+        # A day already in the cache opens the picker at once, STALE OR NOT:
+        # the recording view keeps today's list on screen, and making a rename
+        # wait ~20 s for a fresh copy of that same list read as a bug (seen
+        # 2026-12-15 11:25 — the 10:01 list was past its 10-min TTL, so the
+        # rename re-fetched). The picker's last entry re-fetches on request,
+        # for a meeting added to the calendar after the list was read.
 
-        def _start_cal_rename(self, data: dict):
+        def _start_cal_rename(self, data: dict, force: bool = False):
             wav = data.get("wav_path")
             when = _recording_started_at(wav) if wav else None
             if when is None:
                 _alert(self, _t("ctx.rename_failed_title"),
                                     _t("ctx.rename_failed_format"))
                 return
-            self._cal_rename_busy = True
             day = when.strftime("%Y-%m-%d")
+            if not force:
+                cached, fresh = _calendar_cache_get(day)
+                if cached:
+                    _log("CAL", f"history rename: {len(cached)} cached "
+                                f"event(s) for {day} (fresh={fresh})")
+                    self._on_cal_rename_ready(data, cached, "")
+                    return
+            self._cal_rename_busy = True
             InfoBar.info(title=_t("ctx.cal_loading_title"),
                          content=_t("ctx.cal_loading_body", day=day),
                          parent=self.window(), position=InfoBarPosition.TOP,
@@ -17068,7 +19986,8 @@ def _cmd_ui_body(args, cfg):
 
             def _work():
                 try:
-                    events, err = _calendar_events_cached(day, cfg)
+                    events, err = _calendar_events_cached(day, cfg,
+                                                          force=force)
                 except Exception as e:                # pragma: no cover
                     _log("ERR", f"cal rename fetch: {type(e).__name__}: {e}")
                     events, err = [], "cal.err.unknown"
@@ -17097,10 +20016,16 @@ def _cmd_ui_body(args, cfg):
                 return
             labels = [f"{e.start}  {e.title}" if e.start else e.title
                       for e in ranked]
+            at = _fmt_fetched_at(_calendar_fetched_at(when.strftime("%Y-%m-%d")))
+            reload_label = (_t("ctx.cal_reload_at", at=at) if at
+                            else _t("ctx.cal_reload"))
             choice, ok = QInputDialog.getItem(
                 self, _t("ctx.cal_pick_title"),
                 _t("ctx.cal_pick_prompt", ts=when.strftime("%H:%M")),
-                labels, 0, False)
+                labels + [reload_label], 0, False)
+            if ok and choice == reload_label:
+                self._start_cal_rename(data, force=True)
+                return
             if not ok or choice not in labels:
                 return
             ev = ranked[labels.index(choice)]
@@ -17140,10 +20065,18 @@ def _cmd_ui_body(args, cfg):
             act_cal_rename.setEnabled(
                 bool((cfg.get("calendar") or {}).get("enabled", False))
                 and not self._cal_rename_busy)
+            # Free the disk the audio takes and keep the text. Only offered
+            # when there IS text to keep: deleting the audio of an
+            # untranscribed meeting would delete the meeting itself, which
+            # is what the next item is for.
+            act_delete_audio = QAction(_t("ctx.delete_audio"), menu)
+            act_delete_audio.setEnabled(
+                bool(data.get("audio_exists")) and _meeting_has_text(data))
             act_delete = QAction(_t("ctx.delete"), menu)
             act_reveal = QAction(_t("ctx.reveal"), menu)
             menu.addAction(act_rename)
             menu.addAction(act_cal_rename)
+            menu.addAction(act_delete_audio)
             menu.addAction(act_delete)
             menu.addAction(act_reveal)
 
@@ -17188,11 +20121,47 @@ def _cmd_ui_body(args, cfg):
             def _do_reveal():
                 _open_path(data["wav_path"].parent)
 
+            def _meeting_name():
+                label = _format_timestamp_label(data["stem"])
+                return label.partition(" · ")[2] or label
+
+            def _do_delete_audio():
+                wav = data["wav_path"]
+                if _pipeline_key(wav) in _BUSY_PIPELINE_WAVS:
+                    _alert(self, _t("ctx.delete_blocked_title"),
+                           _t("ctx.delete_blocked_msg"))
+                    return
+                try:
+                    size = wav.stat().st_size
+                except OSError:
+                    self._sync_from_disk()   # already gone: just catch up
+                    return
+                if not _confirm_dialog(
+                    self,
+                    _t("ctx.delete_audio_title", name=_meeting_name()),
+                    _t("ctx.delete_audio_confirm", size=_human_bytes(size)),
+                    confirm=_t("ctx.delete_audio_btn"), destructive=True,
+                ):
+                    return
+                freed, error = _delete_meeting_audio(wav)
+                if error:
+                    _alert(self, _t("ctx.delete_failed_title"),
+                           _t("ctx.delete_failed_msg", err=error), kind="error")
+                # Rescan: the row turns 录音已删除 and, if this meeting is
+                # the one shown, the detail re-renders with the new buttons.
+                self._sync_from_disk()
+                if freed:
+                    InfoBar.success(
+                        title=_t("ctx.delete_audio_done", size=_human_bytes(freed)),
+                        content=wav.name, parent=self.window(),
+                        position=InfoBarPosition.TOP, duration=4000)
+
             def _do_delete():
                 wav = data["wav_path"]
-                # Guard: a running pipeline owns the files. Same logic as
-                # RecordingInterface — block delete and tell the user why.
-                if self._pipeline_thread is not None:
+                # Guard: a running pipeline owns ITS meeting's files — only
+                # that meeting is blocked. Any other one can be deleted while
+                # notes are being generated (this used to block every delete).
+                if _pipeline_key(wav) in _BUSY_PIPELINE_WAVS:
                     _alert(
                         self, _t("ctx.delete_blocked_title"),
                         _t("ctx.delete_blocked_msg"),
@@ -17238,6 +20207,7 @@ def _cmd_ui_body(args, cfg):
                 _defer(lambda: self._start_cal_rename(data)))
             act_reveal.triggered.connect(_defer(_do_reveal))
             act_delete.triggered.connect(_defer(_do_delete))
+            act_delete_audio.triggered.connect(_defer(_do_delete_audio))
             global_pos = self.list_w.mapToGlobal(pos)
             screen = QGuiApplication.screenAt(global_pos)
             if screen is not None:
@@ -17257,7 +20227,7 @@ def _cmd_ui_body(args, cfg):
             if not self._current:
                 return
             target: Path = self._current["wav_path"]
-            if not target.exists():
+            if not _pipeline_can_run(self._current):
                 _alert(
                     self, _t("pipe.warn.file_missing_title"),
                     _t("pipe.warn.file_missing_msg", name=target.name),
@@ -17294,6 +20264,8 @@ def _cmd_ui_body(args, cfg):
             thread.finished.connect(thread.deleteLater)
             self._pipeline_worker = worker
             self._pipeline_thread = thread
+            self._pipeline_target = _pipeline_key(target)
+            _BUSY_PIPELINE_WAVS.add(self._pipeline_target)
             thread.start()
 
         def _on_pipeline_done(self, path_str: str):
@@ -17334,6 +20306,8 @@ def _cmd_ui_body(args, cfg):
             self.h_log_view.setVisible(False)
 
         def _reset_after_pipeline(self):
+            _BUSY_PIPELINE_WAVS.discard(getattr(self, "_pipeline_target", None))
+            self._pipeline_target = None
             self.h_progress.setVisible(False)
             self.h_cancel_btn.setVisible(False)
             # Re-arm the cancel button in case `_on_cancel_pipeline` had
@@ -17785,9 +20759,13 @@ def _cmd_ui_body(args, cfg):
                             engine=self._opt_label("mt", engine))
                 else:
                     mt = _t("cfg.set.capnow.mt.off")
+                stem = _caption_asr_model_url(lc).rsplit("/", 1)[-1].removesuffix(".tar.bz2")
+                label, mb = _SHERPA_MODEL_INFO.get(stem, (stem, 0))
+                asr = _t("cfg.set.capnow.asr", model=label, size=_fmt_model_mb(mb))
                 self._cap_now.setText(_t(
-                    "cfg.set.capnow.text", lang=_t(f"cfg.set.capnow.lang.{lang}"),
-                    asr=_t(f"cfg.set.capnow.asr.{lang}"), mt=mt))
+                    "cfg.set.capnow.text",
+                    lang=_caption_language_label(lang, _LANG["current"]),
+                    asr=asr, mt=mt))
 
         def showEvent(self, ev):
             # Language / translation are changed from the caption panel on
@@ -17796,7 +20774,10 @@ def _cmd_ui_body(args, cfg):
             super().showEvent(ev)
 
         def _opt_label(self, lid: str, value: str) -> str:
-            group = "mt" if lid == "mt" else "p"
+            if lid.startswith("asr_"):
+                return _caption_asr_option_label(
+                    value, lid.removeprefix("asr_"), _LANG["current"])
+            group = {"mt": "mt", "engine": "stt"}.get(lid, "p")
             key = f"cfg.set.opt.{group}.{value or 'none'}"
             text = _t(key)
             return value if text == key else text
@@ -18246,6 +21227,766 @@ def _cmd_ui_body(args, cfg):
     #     the window frame itself.
     #   * Windows / Linux keep their respective native chrome.
 
+    # ── Translate view ────────────────────────────────────────────────────
+
+    # Display names for live_captions.mt_provider — the Translate view uses
+    # the same offline backend as the live captions.
+    _MT_PROVIDER_NAMES = {"hymt": "Hy-MT", "hy-mt": "Hy-MT",
+                          "marian": "opus-mt", "default": "opus-mt"}
+
+    class _TrSourceEdit(QPlainTextEdit):
+        """The Translate view's source pane. A pasted (⌘V) or dropped image —
+        a screenshot, an image copied from a browser or Slack, an image file
+        copied in Finder — is handed to `image_pasted` for on-device OCR
+        instead of being ignored. Clipboard content that carries plain text
+        too (a web page selection with pictures in it) pastes as text."""
+
+        image_pasted = pyqtSignal(object)        # list[QImage]
+
+        _IMAGE_EXT = (".png", ".jpg", ".jpeg", ".heic", ".tif", ".tiff",
+                      ".bmp", ".gif", ".webp")
+
+        def _images_from(self, source) -> list:
+            """Every image in the clipboard / drop: one bitmap, or every
+            image file when several are copied in Finder or dropped."""
+            from PyQt6.QtGui import QImage
+            if source.hasImage() and not source.hasText():
+                img = source.imageData()
+                if isinstance(img, QImage) and not img.isNull():
+                    return [img]
+            out = []
+            if source.hasUrls():
+                for url in source.urls():
+                    path = url.toLocalFile()
+                    if path and path.lower().endswith(self._IMAGE_EXT):
+                        img = QImage(path)
+                        if not img.isNull():
+                            out.append(img)
+            return out
+
+        def canInsertFromMimeData(self, source):
+            return (bool(self._images_from(source))
+                    or super().canInsertFromMimeData(source))
+
+        def insertFromMimeData(self, source):
+            imgs = self._images_from(source)
+            if imgs:
+                self.image_pasted.emit(imgs)
+                return
+            super().insertFromMimeData(source)
+
+    class _TrImageThumb(QWidget):
+        """One pasted image in the source pane's attachment strip (the
+        shape of a chat composer's attachments): the image cropped to a
+        rounded square, anchored top-left so a screenshot's first lines
+        show; a × in the corner on hover; a gray veil with a label while its
+        text is being read or when none was found. Click → full preview."""
+
+        clicked = pyqtSignal(int)
+        remove_requested = pyqtSignal(int)
+
+        SIZE = 88
+        _CLOSE = 20          # diameter of the × button
+        _PAD = 6             # room for the × to overhang the corner
+
+        def __init__(self, item_id: int, img, parent=None):
+            super().__init__(parent)
+            self._id = item_id
+            self._img = img
+            self._pix = None
+            self._state = "queued"
+            self._hover = False
+            self._hover_close = False
+            self.setFixedSize(self.SIZE + self._PAD, self.SIZE + self._PAD)
+            self.setMouseTracking(True)
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.setToolTip(_t("tr.img.tip"))
+
+        def set_state(self, state: str):
+            self._state = state
+            self.update()
+
+        def _thumb_rect(self):
+            from PyQt6.QtCore import QRectF
+            return QRectF(0.5, self._PAD + 0.5, self.SIZE - 1, self.SIZE - 1)
+
+        def _close_rect(self):
+            from PyQt6.QtCore import QRectF
+            return QRectF(self.SIZE - self._CLOSE + self._PAD - 1, 1,
+                          self._CLOSE, self._CLOSE)
+
+        def _pixmap(self):
+            from PyQt6.QtGui import QPixmap
+            dpr = self.devicePixelRatioF() or 1.0
+            side = int(round(self.SIZE * dpr))
+            if self._pix is not None and self._pix.width() == side:
+                return self._pix
+            # Cover the square, anchored top-left: where a screenshot's
+            # text starts, so the thumbnail shows which one it is.
+            img = self._img.scaled(
+                side, side, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation)
+            pix = QPixmap.fromImage(img.copy(0, 0, side, side))
+            pix.setDevicePixelRatio(dpr)
+            self._pix = pix
+            return pix
+
+        def paintEvent(self, _e):
+            from PyQt6.QtGui import QPainterPath
+            p = QPainter(self)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            r = self._thumb_rect()
+            path = QPainterPath()
+            path.addRoundedRect(r, 8, 8)
+            p.save()
+            p.setClipPath(path)
+            p.fillRect(r, QColor(_SURFACE_ALT))
+            p.drawPixmap(r.toRect(), self._pixmap())
+            label = {"queued": "tr.img.queued", "ocr": "tr.img.ocr",
+                     "empty": "tr.img.empty", "failed": "tr.img.failed"}.get(self._state)
+            if label:
+                p.fillRect(r, QColor(255, 255, 255, 170))
+                font = p.font()
+                font.setPointSizeF(max(font.pointSizeF() - 1, 9))
+                p.setFont(font)
+                p.setPen(QColor("#ff3b30" if self._state == "failed" else _TEXT_SECTION))
+                p.drawText(r, Qt.AlignmentFlag.AlignCenter, _t(label))
+            p.restore()
+            p.setPen(QPen(QColor(_ACCENT) if self._hover else QColor(_HAIRLINE), 1))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(r, 8, 8)
+            if self._hover:
+                c = self._close_rect()
+                p.setPen(QPen(QColor(_HAIRLINE), 1))
+                p.setBrush(QColor("#e9e9ee" if self._hover_close else _CARD_BG))
+                p.drawEllipse(c)
+                pen = QPen(QColor("#3a3a3c"), 1.4)
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                p.setPen(pen)
+                k = self._CLOSE * 0.22
+                cx, cy = c.center().x(), c.center().y()
+                p.drawLine(int(cx - k), int(cy - k), int(cx + k), int(cy + k))
+                p.drawLine(int(cx - k), int(cy + k), int(cx + k), int(cy - k))
+            p.end()
+
+        def enterEvent(self, e):
+            self._hover = True
+            self.update()
+            super().enterEvent(e)
+
+        def leaveEvent(self, e):
+            self._hover = self._hover_close = False
+            self.update()
+            super().leaveEvent(e)
+
+        def mouseMoveEvent(self, e):
+            over = self._close_rect().contains(e.position())
+            if over != self._hover_close:
+                self._hover_close = over
+                self.setToolTip(_t("tr.img.remove" if over else "tr.img.tip"))
+                self.update()
+            super().mouseMoveEvent(e)
+
+        def mouseReleaseEvent(self, e):
+            if e.button() == Qt.MouseButton.LeftButton:
+                if self._hover and self._close_rect().contains(e.position()):
+                    self.remove_requested.emit(self._id)
+                elif self._thumb_rect().contains(e.position()):
+                    self.clicked.emit(self._id)
+            super().mouseReleaseEvent(e)
+
+    class _TrImageStrip(QScrollArea):
+        """The row of pasted images above the source text; hidden while
+        empty, scrolls sideways when the images outgrow the pane. No
+        stylesheet on the scroll area itself (that swaps macOS's overlay
+        scrollbars for arrow-button bars) — transparency comes from the
+        viewport not filling its background."""
+
+        open_requested = pyqtSignal(int)
+        remove_requested = pyqtSignal(int)
+
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self.setWidgetResizable(True)
+            self.setFrameShape(QFrame.Shape.NoFrame)
+            self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.viewport().setAutoFillBackground(False)
+            inner = QWidget(self)
+            inner.setAutoFillBackground(False)
+            self._row = QHBoxLayout(inner)
+            self._row.setContentsMargins(0, 0, 0, 0)
+            self._row.setSpacing(8)
+            self._row.addStretch(1)
+            self.setWidget(inner)
+            inner.setAutoFillBackground(False)   # setWidget turns it on
+            self.setFixedHeight(_TrImageThumb.SIZE + _TrImageThumb._PAD + 4)
+            self._thumbs: "dict[int, _TrImageThumb]" = {}
+            self.setVisible(False)
+
+        def add_image(self, item_id: int, img):
+            th = _TrImageThumb(item_id, img, self.widget())
+            th.clicked.connect(self.open_requested)
+            th.remove_requested.connect(self.remove_requested)
+            self._row.insertWidget(self._row.count() - 1, th)
+            self._thumbs[item_id] = th
+            self.setVisible(True)
+            QTimer.singleShot(0, lambda: self.horizontalScrollBar().setValue(
+                self.horizontalScrollBar().maximum()))
+
+        def set_state(self, item_id: int, state: str):
+            th = self._thumbs.get(item_id)
+            if th is not None:
+                th.set_state(state)
+
+        def remove_image(self, item_id: int):
+            th = self._thumbs.pop(item_id, None)
+            if th is not None:
+                self._row.removeWidget(th)
+                th.deleteLater()
+            self.setVisible(bool(self._thumbs))
+
+        def clear_images(self):
+            for iid in list(self._thumbs):
+                self.remove_image(iid)
+
+        def refresh_labels(self):
+            for th in self._thumbs.values():
+                th.setToolTip(_t("tr.img.tip"))
+                th.update()
+
+    class _TrImagePreview(QDialog):
+        """A pasted image at full size (scaled down to fit the screen).
+        ← / → step through the other images, click / Esc / Space close —
+        the Quick Look keys."""
+
+        def __init__(self, images: list, index: int, parent=None):
+            super().__init__(parent)
+            self._images = images
+            self._index = index
+            self.setModal(True)
+            self.setStyleSheet(f"QDialog {{ background-color: {_WINDOW_BG}; }}")
+            v = QVBoxLayout(self)
+            v.setContentsMargins(16, 16, 16, 16)
+            self._label = QLabel(self)
+            self._label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._label.setCursor(Qt.CursorShape.PointingHandCursor)
+            v.addWidget(self._label, stretch=1)
+            self._show()
+
+        def _show(self):
+            from PyQt6.QtGui import QPixmap
+            img = self._images[self._index]
+            screen = (self.parentWidget().screen() if self.parentWidget()
+                      else QGuiApplication.primaryScreen())
+            avail = screen.availableGeometry()
+            max_w, max_h = int(avail.width() * 0.85) - 32, int(avail.height() * 0.85) - 32
+            dpr = screen.devicePixelRatio() or 1.0
+            # A screenshot is captured at device pixels: show it 1:1 on
+            # screen, only scaling down when it doesn't fit.
+            w, h = img.width() / dpr, img.height() / dpr
+            scale = min(1.0, max_w / max(w, 1), max_h / max(h, 1))
+            tw, th = max(1, int(w * scale)), max(1, int(h * scale))
+            pix = QPixmap.fromImage(img.scaled(
+                int(tw * dpr), int(th * dpr), Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation))
+            pix.setDevicePixelRatio(dpr)
+            self._label.setPixmap(pix)
+            self._label.setFixedSize(tw, th)
+            self.setWindowTitle(_t("tr.img.preview", i=self._index + 1,
+                                   n=len(self._images)))
+            self.adjustSize()
+
+        def keyPressEvent(self, e):
+            key = e.key()
+            if key in (Qt.Key.Key_Left, Qt.Key.Key_Right) and len(self._images) > 1:
+                step = -1 if key == Qt.Key.Key_Left else 1
+                self._index = (self._index + step) % len(self._images)
+                self._show()
+                return
+            if key == Qt.Key.Key_Space:
+                self.accept()
+                return
+            super().keyPressEvent(e)
+
+        def mouseReleaseEvent(self, e):
+            self.accept()
+
+    class TranslateInterface(QWidget):
+        """Free-text zh ⇄ en translation with the local caption MT backend.
+
+        The model loads lazily on the first translation and is shared with
+        the live captions through `_caption_backend_cache`, so translating
+        during a recording costs no second copy in memory. Work runs on a
+        plain thread; results come back through queued signals.
+        """
+
+        tr_progress = pyqtSignal(int, int, int)   # job, done, total
+        tr_done = pyqtSignal(int, str, float)     # job, text, seconds
+        tr_failed = pyqtSignal(int, str)          # job, message
+        ocr_done = pyqtSignal(int, str, float)    # ocr job, text, seconds
+        ocr_failed = pyqtSignal(int, str)         # ocr job, message
+
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self.setObjectName("translateInterface")
+            self._lang_callbacks: list = []
+            self._job = 0               # id of the newest job; stale ones are ignored
+            self._busy = False
+            self._cancel = threading.Event()
+            self._status_key: "tuple[str, dict] | None" = None
+            # Pasted images, in paste order: {id, img, state, text}. state is
+            # queued → ocr → done / empty / failed; text is what its OCR
+            # inserted into the source pane (removed with the image).
+            self._images: "list[dict]" = []
+            self._img_seq = 0
+            self._ocr_running: "int | None" = None   # image id being read
+            self._ocr_inserted = False  # text arrived since the queue was last idle
+            self._dst_text = ""         # raw translation, for copy
+            self._build_ui()
+            self.ocr_done.connect(self._on_ocr_done)
+            self.ocr_failed.connect(self._on_ocr_failed)
+            self.tr_progress.connect(self._on_progress)
+            self.tr_done.connect(self._on_done)
+            self.tr_failed.connect(self._on_failed)
+
+        def _i18n(self, widget, key, attr="setText"):
+            def update():
+                getattr(widget, attr)(_t(key))
+            self._lang_callbacks.append(update)
+            update()
+
+        def apply_language(self):
+            for cb in self._lang_callbacks:
+                cb()
+            self._fill_targets()
+            self._refresh_engine_label()
+            self._render_status()
+            self._render_buttons()
+            self.img_strip.refresh_labels()
+
+        # ── layout ──
+        def _pane(self, title_key: str, editor, above=None) -> QFrame:
+            card = QFrame(self)
+            card.setObjectName("trCard")
+            card.setStyleSheet(
+                f"#trCard {{ background-color: {_CARD_BG}; "
+                f"border: 1px solid {_HAIRLINE}; border-radius: 12px; }}")
+            v = QVBoxLayout(card)
+            v.setContentsMargins(16, 12, 16, 12)
+            v.setSpacing(8)
+            head = QHBoxLayout()
+            title = StrongBodyLabel("", card)
+            self._i18n(title, title_key)
+            head.addWidget(title)
+            head.addStretch(1)
+            v.addLayout(head)
+            editor.setStyleSheet(
+                "QPlainTextEdit, QTextEdit { background: transparent; "
+                "border: none; font-size: 14px; }")
+            if above is not None:
+                v.addWidget(above)
+            v.addWidget(editor, stretch=1)
+            card._head = head
+            return card
+
+        def _build_ui(self):
+            from PyQt6.QtGui import QShortcut, QKeySequence
+            root = QVBoxLayout(self)
+            root.setContentsMargins(_VIEW_MARGIN_H + 12, _VIEW_MARGIN_V,
+                                    _VIEW_MARGIN_H + 12, _VIEW_MARGIN_V)
+            root.setSpacing(10)
+
+            title = TitleLabel("", self)
+            self._i18n(title, "tr.title")
+            root.addWidget(title)
+
+            # One toolbar row (user layout, 2026-12-15): direction, then the
+            # two actions right beside it, then the model and the privacy
+            # note — the note used to take a line of its own above the row.
+            bar = QHBoxLayout()
+            bar.setSpacing(8)
+            self.target_combo = ComboBox(self)
+            self.target_combo.setMinimumWidth(170)
+            self._fill_targets()
+            bar.addWidget(self.target_combo)
+            self.clear_btn = PushButton("", self)
+            self._i18n(self.clear_btn, "tr.btn.clear")
+            self.clear_btn.clicked.connect(self._clear)
+            bar.addWidget(self.clear_btn)
+            self.go_btn = PrimaryPushButton("", self)
+            self.go_btn.clicked.connect(self._on_go)
+            bar.addWidget(self.go_btn)
+            bar.addSpacing(8)
+            self.engine_label = _muted(CaptionLabel("", self))
+            bar.addWidget(self.engine_label)
+            sub = _muted(CaptionLabel("", self))
+            self._i18n(sub, "tr.subtitle")
+            bar.addWidget(sub)
+            bar.addStretch(1)
+            root.addLayout(bar)
+
+            panes = QHBoxLayout()
+            panes.setSpacing(_VIEW_COL_GAP)
+            self.src_edit = _TrSourceEdit(self)
+            self._i18n(self.src_edit, "tr.src.placeholder", "setPlaceholderText")
+            self.src_edit.image_pasted.connect(self._on_images_pasted)
+            # Pasted images stay visible as thumbnails above the text
+            # (click to view, × to remove), like a chat composer's
+            # attachments — before, an image vanished into OCR'd text and
+            # there was no way to look at it again or take it back out.
+            self.img_strip = _TrImageStrip(self)
+            self.img_strip.open_requested.connect(self._open_image)
+            self.img_strip.remove_requested.connect(self._remove_image)
+            # Rich text view: paragraph spacing, taller lines and hanging
+            # indents for list items (`_render_dst`) — a plain-text pane ran
+            # every wrapped line flush left, so bullets and paragraphs blurred
+            # into one block.
+            self.dst_edit = TextEdit(self)
+            self.dst_edit.setReadOnly(True)
+            src_card = self._pane("tr.src", self.src_edit, above=self.img_strip)
+            dst_card = self._pane("tr.dst", self.dst_edit)
+            self.copy_btn = PushButton("", dst_card)
+            self._i18n(self.copy_btn, "tr.btn.copy")
+            self.copy_btn.clicked.connect(self._copy)
+            self.copy_btn.setEnabled(False)
+            dst_card._head.addWidget(self.copy_btn)
+            # Same header height on both panes, so the two texts start on
+            # the same line even though only the translation has a button.
+            head_h = self.copy_btn.sizeHint().height()
+            for card in (src_card, dst_card):
+                strut = QWidget(card)
+                strut.setFixedSize(0, head_h)
+                card._head.addWidget(strut)
+            panes.addWidget(src_card, stretch=1)
+            panes.addWidget(dst_card, stretch=1)
+            root.addLayout(panes, stretch=1)
+
+            self.progress = ProgressBar(self)
+            self.progress.setVisible(False)
+            root.addWidget(self.progress)
+            self.status_label = _muted(CaptionLabel("", self))
+            self.status_label.setWordWrap(True)
+            root.addWidget(self.status_label)
+
+            for seq in ("Ctrl+Return", "Ctrl+Enter"):   # ⌘↩ on macOS
+                sc = QShortcut(QKeySequence(seq), self)
+                sc.activated.connect(self._on_go)
+            self._refresh_engine_label()
+            self._render_buttons()
+
+        def _fill_targets(self):
+            current = self.target_combo.currentData() if self.target_combo.count() else "auto"
+            self.target_combo.blockSignals(True)
+            self.target_combo.clear()
+            for code in _TEXT_MT_TARGETS:
+                self.target_combo.addItem(_t(f"tr.target.{code}"), userData=code)
+            idx = max(0, list(_TEXT_MT_TARGETS).index(current or "auto"))
+            self.target_combo.setCurrentIndex(idx)
+            self.target_combo.blockSignals(False)
+
+        def _mt_config(self) -> "tuple[dict, dict]":
+            # Read fresh each time so a provider switched in 配置 applies
+            # without restarting the app.
+            cfg = load_config()
+            lc = _deep_merge(DEFAULT_CONFIG["live_captions"],
+                             cfg.get("live_captions", {}))
+            return cfg, lc
+
+        def _refresh_engine_label(self):
+            try:
+                _, lc = self._mt_config()
+                provider = (lc.get("mt_provider") or "default").strip().lower()
+            except Exception:
+                provider = "default"
+            name = _MT_PROVIDER_NAMES.get(provider, provider)
+            self.engine_label.setText(_t("tr.engine", name=name))
+
+        def on_shown(self):
+            self._refresh_engine_label()
+            self.src_edit.setFocus()
+
+        # ── status ──
+        def _set_status(self, key: "str | None", **fmt):
+            self._status_key = (key, fmt) if key else None
+            self._render_status()
+
+        def _render_status(self):
+            if not self._status_key:
+                self.status_label.setText("")
+                return
+            key, fmt = self._status_key
+            self.status_label.setText(_t(key, **fmt))
+
+        def _render_buttons(self):
+            self.go_btn.setText(_t("tr.btn.stop" if self._busy else "tr.btn.translate"))
+            self.target_combo.setEnabled(not self._busy)
+            self.clear_btn.setEnabled(not self._busy)
+
+        # ── actions ──
+        def _on_go(self):
+            if self._busy:
+                self._cancel.set()
+                return
+            text = self.src_edit.toPlainText()
+            if not text.strip():
+                # Translating nothing gives nothing: empty the translation
+                # pane (it would otherwise keep showing the last result next
+                # to an empty source).
+                self._render_dst("")
+                self.copy_btn.setEnabled(False)
+                self._set_status(None)
+                self.src_edit.setFocus()
+                return
+            target = self.target_combo.currentData() or "auto"
+            self._job += 1
+            job = self._job
+            self._cancel = threading.Event()
+            cancel = self._cancel
+            self._busy = True
+            self._render_buttons()
+            self.copy_btn.setEnabled(False)
+            self._render_dst("")
+            self.progress.setVisible(True)
+            self.progress.setValue(0)
+            self._set_status("tr.status.loading")
+            try:
+                cfg, lc = self._mt_config()
+            except Exception as e:
+                self._on_failed(job, f"{type(e).__name__}: {e}")
+                return
+
+            def work():
+                t0 = time.time()
+                try:
+                    backend = _load_mt_backend(cfg, lc)
+                    out = translate_text(
+                        text, target, backend.translate,
+                        on_progress=lambda d, n: self.tr_progress.emit(job, d, n),
+                        cancelled=cancel.is_set)
+                    self.tr_done.emit(job, out, time.time() - t0)
+                except Exception as e:
+                    _log("ERR", f"translate view: {type(e).__name__}: {e}")
+                    self.tr_failed.emit(job, f"{type(e).__name__}: {e}")
+
+            threading.Thread(target=work, name="translate-view", daemon=True).start()
+
+        def _on_progress(self, job: int, done: int, total: int):
+            if job != self._job:
+                return
+            self.progress.setValue(int(done * 100 / max(total, 1)))
+            self._set_status("tr.status.progress", done=done, total=total)
+
+        def _finish(self):
+            self._busy = False
+            self.progress.setVisible(False)
+            self._render_buttons()
+
+        def _on_done(self, job: int, out: str, secs: float):
+            if job != self._job:
+                return
+            stopped = self._cancel.is_set()
+            self._finish()
+            self._render_dst(out)
+            self.copy_btn.setEnabled(bool(out.strip()))
+            if stopped:
+                self._set_status("tr.status.stopped")
+            elif out == self.src_edit.toPlainText():
+                self._set_status("tr.status.nothing")
+            else:
+                self._set_status("tr.status.done", secs=secs)
+
+        def _on_failed(self, job: int, msg: str):
+            if job != self._job:
+                return
+            self._finish()
+            self._set_status("tr.status.failed", err=msg)
+
+        # Paragraph layout of the translation pane.
+        _DST_LINE_HEIGHT = 150          # percent of the font's line height
+        _DST_PARA_GAP = 8               # px after every non-empty line
+
+        def _render_dst(self, text: str):
+            """Show `text` one paragraph per line with breathing room between
+            paragraphs, and list items (•, -, 1.) with a hanging indent so a
+            wrapped item lines up under its own text. Copy uses the raw text."""
+            from PyQt6.QtGui import QTextBlockFormat
+            self._dst_text = text or ""
+            doc = self.dst_edit.document()
+            doc.clear()
+            if not self._dst_text:
+                return
+            fm = QFontMetrics(self.dst_edit.font())
+            space = fm.horizontalAdvance(" ")
+            cur = QTextCursor(doc)
+            first = True
+            for line in self._dst_text.split("\n"):
+                body = line.lstrip()
+                lead = (len(line) - len(body)) * space
+                fmt = QTextBlockFormat()
+                fmt.setLineHeight(float(self._DST_LINE_HEIGHT),
+                                  QTextBlockFormat.LineHeightTypes.ProportionalHeight.value)
+                fmt.setBottomMargin(self._DST_PARA_GAP if body else 0)
+                m = _OCR_BULLET_RE.match(body)
+                hang = fm.horizontalAdvance(m.group(0)) if m and m.end() < len(body) else 0
+                fmt.setLeftMargin(lead + hang)
+                fmt.setTextIndent(-hang)
+                if first:
+                    cur.setBlockFormat(fmt)
+                    first = False
+                else:
+                    cur.insertBlock(fmt)
+                cur.insertText(body)
+            self.dst_edit.moveCursor(QTextCursor.MoveOperation.Start)
+
+        # ── pasted images ──
+        def _image(self, item_id: int) -> "dict | None":
+            return next((it for it in self._images if it["id"] == item_id), None)
+
+        def _on_images_pasted(self, imgs: list):
+            for img in imgs:
+                self._img_seq += 1
+                item = {"id": self._img_seq, "img": img, "state": "queued", "text": ""}
+                self._images.append(item)
+                self.img_strip.add_image(item["id"], img)
+            self._pump_ocr()
+
+        def _set_image_state(self, item: dict, state: str):
+            item["state"] = state
+            self.img_strip.set_state(item["id"], state)
+
+        def _pump_ocr(self):
+            """Read the images one at a time, in paste order, so their text
+            lands in the source pane in the order they were pasted."""
+            if self._ocr_running is not None:
+                return
+            item = next((it for it in self._images if it["state"] == "queued"), None)
+            if item is None:
+                return
+            from PyQt6.QtCore import QBuffer, QIODevice
+            img = item["img"]
+            buf = QBuffer()
+            buf.open(QIODevice.OpenModeFlag.WriteOnly)
+            img.save(buf, "PNG")
+            png = bytes(buf.data())
+            iid = item["id"]
+            self._ocr_running = iid
+            self._set_image_state(item, "ocr")
+            self._set_status("tr.status.ocr")
+            _log("PIPELINE", f"translate view: OCR {img.width()}x{img.height()} "
+                             f"({len(png) // 1024} KB)")
+
+            def work():
+                t0 = time.time()
+                try:
+                    text = ocr_image_text(png)
+                    self.ocr_done.emit(iid, text, time.time() - t0)
+                except Exception as e:
+                    _log("ERR", f"translate view OCR: {type(e).__name__}: {e}")
+                    self.ocr_failed.emit(iid, str(e) or type(e).__name__)
+
+            threading.Thread(target=work, name="translate-ocr", daemon=True).start()
+
+        def _ocr_finished(self, iid: int):
+            if self._ocr_running == iid:
+                self._ocr_running = None
+            self._pump_ocr()
+            if self._ocr_running is not None or not self._ocr_inserted:
+                return
+            # Queue drained: translate everything that came in at once.
+            self._ocr_inserted = False
+            if self._busy:
+                self._set_status("tr.status.ocr_done")
+                return
+            self._on_go()
+
+        def _on_ocr_done(self, iid: int, text: str, secs: float):
+            item = self._image(iid)
+            if item is None:                # removed / cleared while reading
+                self._ocr_finished(iid)
+                return
+            _log("PIPELINE", f"translate view: OCR {len(text)} chars in {secs:.1f}s")
+            if not text.strip():
+                self._set_image_state(item, "empty")
+                self._set_status("tr.status.ocr_empty")
+                self._ocr_finished(iid)
+                return
+            cur = self.src_edit.textCursor()
+            insert = text
+            if self.src_edit.toPlainText().strip() and not cur.hasSelection():
+                # Appended text starts a paragraph of its own, a blank line
+                # after what was there (another image's text, usually).
+                if cur.positionInBlock() > 0:
+                    insert = "\n\n" + text
+            cur.insertText(insert)
+            self.src_edit.setTextCursor(cur)
+            item["text"] = text
+            self._set_image_state(item, "done")
+            self._ocr_inserted = True
+            self._ocr_finished(iid)
+
+        def _on_ocr_failed(self, iid: int, msg: str):
+            item = self._image(iid)
+            if item is not None:
+                self._set_image_state(item, "failed")
+                self._set_status("tr.status.ocr_failed", err=msg)
+            self._ocr_finished(iid)
+
+        def _open_image(self, iid: int):
+            imgs = [it["img"] for it in self._images]
+            idx = next((i for i, it in enumerate(self._images) if it["id"] == iid), None)
+            if idx is None:
+                return
+            dlg = _TrImagePreview(imgs, idx, self.window())
+            dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            dlg.open()
+
+        def _remove_image(self, iid: int):
+            """Take the image out, and the text its OCR put into the source
+            pane while that text is still there unchanged (`_ocr_text_span`)
+            — the image was the reason it was there. Text the user edited
+            stays. If the source changed, the translation is redone."""
+            item = self._image(iid)
+            if item is None:
+                return
+            self._images.remove(item)
+            self.img_strip.remove_image(iid)
+            if self._ocr_running == iid:
+                # Its late result is dropped by `_on_ocr_done`; read the next.
+                self._ocr_running = None
+                self._pump_ocr()
+            doc = self.src_edit.toPlainText()
+            span = _ocr_text_span(doc, item["text"])
+            if span is None:
+                return
+            start, end = span
+            cur = QTextCursor(self.src_edit.document())
+            cur.setPosition(_utf16_len(doc[:start]))
+            cur.setPosition(_utf16_len(doc[:end]), QTextCursor.MoveMode.KeepAnchor)
+            cur.removeSelectedText()        # one undo step (⌘Z brings it back)
+            if self._busy or self._ocr_running is not None:
+                return
+            if not self._dst_text and not self.src_edit.toPlainText().strip():
+                return
+            self._on_go()
+
+        def _clear(self):
+            self._images.clear()
+            self.img_strip.clear_images()
+            self._ocr_running = None        # a late result finds no image
+            self._ocr_inserted = False
+            self.src_edit.clear()
+            self._render_dst("")
+            self.copy_btn.setEnabled(False)
+            self._set_status(None)
+            self.src_edit.setFocus()
+
+        def _copy(self):
+            QGuiApplication.clipboard().setText(self._dst_text)
+            InfoBar.success(title=_t("tr.copied"), content="",
+                            isClosable=True, position=InfoBarPosition.TOP,
+                            duration=2000, parent=self)
+
     class MainWindow(QMainWindow):
         def __init__(self):
             super().__init__()
@@ -18275,12 +22016,15 @@ def _cmd_ui_body(args, cfg):
 
             self.recording_view = RecordingInterface()
             self.history_view = HistoryInterface()
+            self.translate_view = TranslateInterface()
             self.config_view = ConfigInterface()
 
             self._register_view(self.recording_view, FluentIcon.MICROPHONE,
                                 "nav.recording")
             self._register_view(self.history_view, FluentIcon.HISTORY,
                                 "nav.history")
+            self._register_view(self.translate_view, FluentIcon.DICTIONARY,
+                                "nav.translate")
             self._register_view(self.config_view, FluentIcon.SETTING,
                                 "nav.config")
             # 中文/EN toggle lives at the BOTTOM of the left nav (under 配置).
@@ -18407,7 +22151,7 @@ def _cmd_ui_body(args, cfg):
             # widgets. apply_language is best-effort: a view without one
             # just keeps its current labels.
             for view in (self.recording_view, self.history_view,
-                         self.config_view):
+                         self.translate_view, self.config_view):
                 fn = getattr(view, "apply_language", None)
                 if fn is None:
                     continue
@@ -18421,6 +22165,8 @@ def _cmd_ui_body(args, cfg):
             w = self.stack.currentWidget()
             if w is self.history_view:
                 self.history_view.refresh()
+            elif w is self.translate_view:
+                self.translate_view.on_shown()
             elif w is self.config_view:
                 self.config_view._load_into_widgets()
             # The recording view has nothing to refresh on entry any more —
@@ -18468,6 +22214,17 @@ def _cmd_ui_body(args, cfg):
             # other live top-level (a Fluent tooltip / flyout is its own
             # Tool window) keeps the app alive with no window, which the
             # Dock shows as "Running in Background".
+            try:
+                # Must run HERE, not only from atexit: quit() ends the process
+                # through AppKit's terminate -> C exit(), which skips Python's
+                # atexit, and a llama.cpp model still alive at that point
+                # aborts in ggml's Metal teardown.
+                t0 = time.time()
+                n = _close_caption_llm_backends()
+                _log("PIPELINE", f"released {n} llama model(s) before quit "
+                                 f"in {time.time() - t0:.2f}s")
+            except Exception as e:
+                _log("ERR", f"Qt closeEvent release llm: {type(e).__name__}: {e}")
             _log("PIPELINE", "main window closed; quitting app")
             QApplication.instance().quit()
 
@@ -18519,7 +22276,7 @@ def main():
                         version=f"MeetingScribe {__version__}")
     sub = parser.add_subparsers(dest="cmd", metavar="<命令>")
 
-    stt_help = "可选：funasr（默认）/ openai / gemini，或 stt 配置中的任意 key"
+    stt_help = "可选：auto（默认）/ sensevoice_mlx / sensevoice / funasr / openai / gemini，或 stt 配置中的任意 key"
     llm_help = "可选：codex_proxy（默认）/ claude / openai / gemini，或 llm 配置中的任意 key"
 
     mode_help = "运行模式：meeting（会议纪要，默认）| interview（面试总结）| sharing（分享总结）"
@@ -18573,14 +22330,13 @@ def main():
     p_cap.add_argument("--rule3", type=float, metavar="SEC",
                        help="覆盖断句阈值 rule3（单行最长时长上限）")
     p_cap.add_argument("--language", choices=_CAPTION_LANGUAGES,
-                       help="覆盖 live_captions.language（en=Nemotron，zh=zipformer）")
-    p_cap.add_argument("--chunk-ms", type=int, choices=sorted(_SHERPA_NEMOTRON_URLS),
-                       dest="chunk_ms",
-                       help="覆盖 live_captions.en_chunk_ms（仅 en 生效）")
+                       help="覆盖 live_captions.language（模型按 asr_models 选）")
+    p_cap.add_argument("--asr-model", choices=sorted(_CAPTION_ASR_MODELS), dest="asr_model",
+                       help="覆盖本次会议语言的 live_captions.asr_models（识别模型 A/B）")
     p_cap.add_argument("--translate-to", choices=_CAPTION_TRANSLATE_TARGETS,
                        dest="translate_to",
                        help="覆盖 live_captions.translate_to（zh / en / off）")
-    p_cap.add_argument("--mt", choices=("marian", "nllb", "qwen", "hymt"),
+    p_cap.add_argument("--mt", choices=("marian", "hymt"),
                        help="覆盖 live_captions.mt_provider（翻译模型 A/B）")
 
     p_dev = sub.add_parser("devices", help="列出可用音频设备")
