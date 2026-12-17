@@ -135,12 +135,13 @@ def test_pick_model_file_missing(tmp_path):
 
 def test_ensure_sherpa_model_skips_when_present(tmp_path, monkeypatch):
     monkeypatch.setattr(ms, "CONFIG_DIR", tmp_path)
-    name = ms._SHERPA_ZIPFORMER_URL.rsplit("/", 1)[-1].replace(".tar.bz2", "")
+    url = ms._SHERPA_ZH_URLS["paraformer"]
+    name = url.rsplit("/", 1)[-1].replace(".tar.bz2", "")
     target = tmp_path / "models" / name
     target.mkdir(parents=True)
     (target / "tokens.txt").write_text("a 1\n")
     # No network mock needed: presence of tokens.txt short-circuits download.
-    assert ms._ensure_sherpa_model() == target
+    assert ms._ensure_sherpa_model(url) == target
 
 
 # ── caption language → streaming model ───────────────────────────────────────
@@ -172,7 +173,7 @@ class TestCaptionLanguage:
         for name, url in ms._CAPTION_ASR_MODELS.items():
             assert ms._caption_asr_model_url(
                 {"language": "en", "asr_models": {"en": name}}) == url
-        assert ms._CAPTION_ASR_MODELS["zipformer-2023"] == ms._SHERPA_ZIPFORMER_URL
+        assert ms._CAPTION_ASR_MODELS["paraformer"] == ms._SHERPA_ZH_URLS["paraformer"]
         assert ms._CAPTION_ASR_MODELS["nemotron-3.5-320ms"] == ms._SHERPA_NEMOTRON35_URLS[320]
 
     def test_language_key_beats_other(self):
@@ -344,8 +345,8 @@ def test_engine_refine_flow():
                     "原始文本", np.zeros(16000, dtype=np.float32))
 
     class _FakeRefine:
-        def generate(self, input, batch_size_s):
-            return [{"text": "校验后文本"}]
+        def transcribe(self, audio):
+            return "校验后文本"
 
     eng._load_asr_backend = lambda: _AudioASR(eng)
     eng._load_mt_backend = lambda: _FakeMT()
@@ -491,54 +492,17 @@ def test_translation_coalescing():
         eng.stop()
 
 
-def test_refine_passes_hotword():
-    sink = _EventSink()
-    # The refine pass runs the SAME FunASR model as offline transcription, so
-    # the same filter applies: "sandbox" is English and dropped, "API网关"
-    # contains CJK and survives.
-    eng = ms.LiveCaptionEngine({"stt": {"funasr": {"hotword": "sandbox API网关"}},
-                                 "live_captions": {"language": "zh"}}, sink)
-
-    class _AudioASR(_FakeASR):
-        def accept(self, samples):
-            self.total += samples.size
-            if not self.done and self.total >= 1600:
-                self.done = True
-                self.engine._finalize_segment(
-                    "原始文本", np.zeros(16000, dtype=np.float32))
-
-    class _KwRefine:
-        kwargs = None
-        def generate(self, **kw):
-            _KwRefine.kwargs = kw
-            return [{"text": "校验后文本"}]
-
-    eng._load_asr_backend = lambda: _AudioASR(eng)
-    eng._load_mt_backend = lambda: _FakeMT()
-    eng._load_refine_backend = lambda lang="zh": _KwRefine()
-    eng.start()
-    try:
-        eng.feed("mic", np.full(3200, 0.1, dtype=np.float32), 16000)
-        assert sink.wait_for("refined") is not None
-    finally:
-        eng.stop()
-    # Filtered, not raw: the refine pass shares the FunASR model with offline
-    # transcription, where English biasing is measurably inert.
-    assert _KwRefine.kwargs["hotword"] == "API网关"
-
-
 def test_refine_enabled_by_default_for_chinese():
     assert ms.LiveCaptionEngine({"live_captions": {"language": "zh"}}, lambda ev: None)._refine_enabled is True
 
 
-def test_english_refine_only_with_sensevoice():
-    """English refines with SenseVoice (the default engine). The funasr engine
-    is paraformer-zh: in an English meeting the per-line sniff missed a short
-    line and it rewrote it as 「需要。」, so it stays off for English."""
+def test_english_refine_on_and_retired_engine_setting_ignored():
+    """English refines with SenseVoice. A `refine_engine: "funasr"` left in an
+    old config (FunASR was removed in 1.0.3) no longer turns it off."""
     assert ms.LiveCaptionEngine({}, lambda ev: None)._refine_enabled is True
     assert ms.LiveCaptionEngine(
         {"live_captions": {"language": "en", "refine_engine": "funasr"}},
-        lambda ev: None)._refine_enabled is False
+        lambda ev: None)._refine_enabled is True
     assert ms.LiveCaptionEngine(
         {"live_captions": {"language": "en", "refine": False}},
         lambda ev: None)._refine_enabled is False
@@ -591,7 +555,9 @@ def test_default_config_has_live_captions_block():
     lc = ms.DEFAULT_CONFIG["live_captions"]
     # One recognition path: the former mode/fast/accurate nesting is gone.
     assert "mode" not in lc and "fast" not in lc and "accurate" not in lc
-    assert {"asr_model_dir", "mt_zh_en", "mt_en_zh", "refine"} <= set(lc)
+    assert {"asr_model_dir", "refine", "hymt"} <= set(lc)
+    # opus-mt was removed with torch / transformers in 1.0.3.
+    assert "mt_zh_en" not in lc and "mt_en_zh" not in lc
 
 
 def test_config_jsonc_live_captions_parses():
@@ -801,6 +767,48 @@ def test_mt_worker_plain_translate_backend_still_works():
         eng.stop()
 
 
+
+def test_mt_unavailable_shows_source_only_and_retries_later(monkeypatch):
+    """No opus-mt fallback since 1.0.3: when Hy-MT cannot load, the line is
+    marked untranslated (no 「…」 placeholder left waiting), the panel says
+    why, and the load is tried again after `_MT_LOAD_RETRY_SECS` — not on
+    every line, since one round may be a 1.35 GB download."""
+    monkeypatch.setattr(ms, "_MT_LOAD_RETRY_SECS", 0.3)
+    sink = _EventSink()
+    eng = ms.LiveCaptionEngine(_zh_cfg(), sink)
+    eng._load_asr_backend = lambda: _FakeASR(eng)
+    loads = []
+
+    def load():
+        loads.append(time.time())
+        if len(loads) == 1:
+            raise RuntimeError("Hy-MT 翻译模型加载失败（已尝试 3 次）")
+        return _FakeMT()
+    eng._load_mt_backend = load
+    eng.start()
+    try:
+        eng.feed("mic", np.random.rand(4800).astype(np.float32) * 0.5, 16000)
+        tr = sink.wait_for("translation")
+        assert tr and tr.get("skipped") is True and tr["text"] == ""
+        err = sink.wait_for("error")
+        assert err and "只显示原文" in err["message"]
+        assert len(loads) == 1                 # no reload per line
+        time.sleep(0.5)
+        eng._finalize_segment("第二句话", np.zeros(16000, dtype=np.float32))
+        deadline = time.time() + 5
+        while time.time() < deadline and not any(
+                e["type"] == "translation" and e.get("text") for e in sink.events):
+            time.sleep(0.05)
+        assert any(e["type"] == "translation" and e.get("text") == "EN:第二句话"
+                   for e in sink.events)
+        assert len(loads) == 2
+        # The 「翻译不可用」 line is replaced once translation works again.
+        err_at = sink.events.index(err)
+        assert any(e["type"] == "status" and e.get("state") == "ready"
+                   for e in sink.events[err_at:])
+    finally:
+        eng.stop()
+
 # ── refine backlog + instrumentation ─────────────────────────────────────────
 
 def test_refine_backlog_cap_skips_excess_segments(monkeypatch):
@@ -846,8 +854,8 @@ def test_refine_logs_duration_and_whether_text_changed(monkeypatch):
                     "原始文本", np.zeros(16000, dtype=np.float32))
 
     class _FakeRefine:
-        def generate(self, input, batch_size_s):
-            return [{"text": "校验后文本"}]
+        def transcribe(self, audio):
+            return "校验后文本"
 
     eng._load_asr_backend = lambda: _AudioASR(eng)
     eng._load_mt_backend = lambda: _FakeMT()
@@ -1017,32 +1025,6 @@ def test_collapse_mt_repeats_leaves_normal_text_alone():
         assert ms._collapse_mt_repeats(s) == s
 
 
-def test_mt_backends_pass_repetition_guards(monkeypatch):
-    """The real fix is decode-side: greedy decoding must be forbidden from
-    repeating an n-gram at all."""
-    seen = {}
-
-    class _Tok:
-        def __call__(self, *a, **k):
-            return {}
-        def decode(self, *a, **k):
-            return "out"
-
-    class _Mdl:
-        def generate(self, **kwargs):
-            seen.update(kwargs)
-            return [[0]]
-        def eval(self):
-            return self
-
-    mt = ms._MarianCaptionMT.__new__(ms._MarianCaptionMT)
-    mt._ids = {"zh-en": "x", "en-zh": "y"}
-    mt._models = {"zh-en": (_Tok(), _Mdl())}
-    assert mt.translate("你好世界") == "out"
-    assert seen["no_repeat_ngram_size"] == ms._MT_NO_REPEAT_NGRAM
-    assert seen["repetition_penalty"] == ms._MT_REPETITION_PENALTY
-
-
 def test_translation_events_are_collapsed():
     class _LoopMT:
         def translate(self, text):
@@ -1059,39 +1041,6 @@ def test_translation_events_are_collapsed():
         assert tr and tr["text"] == "Ya"
     finally:
         eng.stop()
-
-
-# ── ALL-CAPS English from the fast streaming model ───────────────────────────
-
-def test_fix_case_sentence_cases_shouted_english():
-    assert ms._caption_fix_case("AND THEN OKAY WERE CON YEAH") == \
-        "And then okay were con yeah"
-
-
-def test_fix_case_restores_hotword_spelling():
-    out = ms._caption_fix_case("THE CHATOPS FLOW ON GKE IS FINE",
-                               ["ChatOps", "GKE", "gVisor"])
-    assert out == "The ChatOps flow on GKE is fine"
-
-
-def test_fix_case_capitalizes_standalone_i():
-    assert ms._caption_fix_case("I THINK I'LL JOIN") == "I think I'll join"
-
-
-def test_fix_case_starts_each_sentence():
-    assert ms._caption_fix_case("WE GO NOW. THEY JOIN LATER") == \
-        "We go now. They join later"
-
-
-def test_fix_case_leaves_mixed_case_alone():
-    for s in ["Maybe james, i think bella join as well.",
-              "这个 GKE 集群没问题", "GKE", "", "OK"]:
-        assert ms._caption_fix_case(s, ["GKE"]) == s
-
-
-def test_fix_case_leaves_chinese_with_acronym_alone():
-    s = "我们把流量切到 GKE 集群上"
-    assert ms._caption_fix_case(s, ["GKE"]) == s
 
 
 # ── live-caption speaker roles ───────────────────────────────────────────────
@@ -1277,17 +1226,9 @@ def _mt_provider_engine(provider):
         {"live_captions": {"mt_provider": provider}}, lambda ev: None)
 
 
-def test_mt_provider_defaults_to_marian(monkeypatch):
-    """With one recognition path there is no mode to follow: opus-mt is the
-    default."""
-    monkeypatch.setattr(ms, "_caption_backend_cache", {})
-    monkeypatch.setattr(ms, "_MarianCaptionMT", lambda lc: "marian-backend")
-    for provider in ("default", "", "marian", "opus", "opus-mt", " MARIAN "):
-        assert _mt_provider_engine(provider)._load_mt_backend() == "marian-backend"
-
-
 def test_retired_mt_providers_load_hymt(monkeypatch):
-    """qwen / nllb were removed; a config still naming one gets Hy-MT."""
+    """qwen / nllb (2026-12) and marian / opus-mt (1.0.3) were removed; a
+    config still naming one — or naming none — gets Hy-MT."""
     monkeypatch.setattr(ms, "_caption_backend_cache", {})
     class _FakeHYMT:
         def __init__(self, *a, **k):
@@ -1297,8 +1238,7 @@ def test_retired_mt_providers_load_hymt(monkeypatch):
             pass
 
     monkeypatch.setattr(ms, "_HYMTCaptionMT", _FakeHYMT)
-    monkeypatch.setattr(ms, "_MarianCaptionMT", lambda lc: "marian-backend")
-    for provider in ("qwen", "nllb", " NLLB "):
+    for provider in ("qwen", "nllb", " NLLB ", "marian", "default", "", "opus-mt"):
         assert isinstance(_mt_provider_engine(provider)._load_mt_backend(),
                           _FakeHYMT)
 
@@ -1400,7 +1340,6 @@ def _sherpa_with(results):
     asr = ms._SherpaCaptionASR.__new__(ms._SherpaCaptionASR)
     asr._rec = _FakeRecognizer(results)
     asr._stream = asr._rec.create_stream()
-    asr._hotwords = []
     asr._seg_audio = []
     asr._raw_hyp = ""
     asr._clean_hyp = ""
@@ -1773,8 +1712,7 @@ class TestCaptionLanguageSwitch:
         assert eng._lang_request == "zh"
 
     def test_switch_flushes_old_model_then_loads_new(self, monkeypatch):
-        # funasr engine: refine is zh-only, so the switch must toggle it.
-        eng = self._engine("en", refine_engine="funasr")
+        eng = self._engine("en")
         old = _NamedASR("nemotron")
         loaded = []
         monkeypatch.setattr(eng, "_load_asr_backend",
@@ -1784,9 +1722,9 @@ class TestCaptionLanguageSwitch:
         assert old.flushed == 1                     # in-flight line finalized first
         assert loaded == ["zh"] and new.name == "zipformer"
         assert eng.asr_backend is new
-        assert eng._refine_enabled                  # zh turns refine on…
+        assert eng._refine_enabled                  # SenseVoice refines zh…
         eng._switch_asr_language(new, "en")
-        assert not eng._refine_enabled              # …and en turns it off
+        assert eng._refine_enabled                  # …and en
 
     def test_failed_load_keeps_the_old_model(self, monkeypatch):
         eng = self._engine("en")
@@ -1913,10 +1851,9 @@ def _model_dir(tmp_path, *files):
 def test_paraformer_dir_loads_a_paraformer(tmp_path, fake_sherpa):
     d = _model_dir(tmp_path, "encoder.int8.onnx", "decoder.int8.onnx")
     asr = ms._SherpaCaptionASR({"asr_model_dir": str(d)}, lambda t: None,
-                               lambda t, a=None: None, hotword="GKE BigQuery")
+                               lambda t, a=None: None)
     assert fake_sherpa.calls == ["paraformer"]
     assert asr._rec.kw["encoder"].endswith("encoder.int8.onnx")
-    assert asr._hotwords == ["GKE", "BigQuery"]      # still used for casing
 
 
 def test_transducer_dir_still_loads_a_transducer(tmp_path, fake_sherpa):
@@ -2039,11 +1976,6 @@ class TestPunctPartial:
 
 
 class TestSenseVoiceRefine:
-    def test_engine_default_and_fallback(self):
-        assert ms._caption_refine_engine({}) == "sensevoice"
-        assert ms._caption_refine_engine({"refine_engine": "FunASR"}) == "funasr"
-        assert ms._caption_refine_engine({"refine_engine": "bogus"}) == "sensevoice"
-
     def test_foreign_script_reply_is_discarded(self):
         r = ms._SenseVoiceRefine.__new__(ms._SenseVoiceRefine)
         class _St:
@@ -2507,7 +2439,7 @@ def test_nemotron35_refuses_sherpa_onnx_1x():
 
 def test_other_language_session_pipeline_gates():
     """A French / Japanese session: no English-only repairs, no refine or
-    review, and translation only through HY-MT, pinned to the target."""
+    review, and translation pinned to the target."""
     ja = {"language": "ja", "translate_to": "", "mt_provider": "hymt"}
     assert ms._caption_translate_to(ja) == "zh"
     assert ms._caption_mt_active(ja)
@@ -2515,7 +2447,6 @@ def test_other_language_session_pipeline_gates():
     # neither may decide whether the line is translated.
     assert ms._caption_mt_wanted("今日は会議です", ja)
     assert ms._caption_mt_wanted("Bonjour à tous", dict(ja, language="fr"))
-    assert not ms._caption_mt_active(dict(ja, mt_provider="marian"))
     assert not ms._caption_mt_active(dict(ja, translate_to="off"))
     assert not ms._caption_refine_on(ja)
     assert ms._caption_refine_on({"language": "en", "refine_engine": "sensevoice"})

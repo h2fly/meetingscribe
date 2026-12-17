@@ -61,7 +61,7 @@ meetingscribe.py — 录音 → 转写 → 校对 → 纪要/面试总结/分享
   python3 meetingscribe.py config --set polish_max_workers=5   # 校对并发数，0=自动(max(4, cpu//2))
 
 ━━━ 各环节 provider 可选值 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-  --transcribe-provider    auto（默认，本地 SenseVoice：Apple 芯片用 GPU）| sensevoice_mlx | sensevoice | funasr | openai | gemini
+  --transcribe-provider    auto（默认，本地 SenseVoice：Apple 芯片用 GPU）| sensevoice_mlx | sensevoice | openai | gemini
   --polish-provider        codex_proxy（默认）| claude | openai | gemini
   --meeting-notes-provider codex_proxy（默认）| claude | openai | gemini
 
@@ -316,7 +316,7 @@ def _purge_old_logs(log_dir: Path, days: int = 7) -> None:
 
 # ── 配置 ──────────────────────────────────────────────────────────────────────
 
-__version__ = "1.0.2"
+__version__ = "1.0.3"
 
 # Packaged as MeetingScribe.app (PyInstaller, see packaging/). Inside the
 # bundle the script's own directory is read-only and replaced on every update,
@@ -438,290 +438,6 @@ def _setup_log_file():
             pass
 
     return fh, _restore
-
-_funasr_model_cache: dict = {}  # (asr_model, vad_model, punc_model) -> AutoModel instance
-
-
-# ── FunASR jieba dict resilience ─────────────────────────────────────────────
-#
-# FunASR's punctuation model (iic/punc_ct-transformer_*) ships a jieba_usr_dict
-# whose lines are <word> only (no frequency column). jieba 0.42.1's module-level
-# load_userdict (jieba/__init__.py:307) crashes on such lines with
-# `IndexError: list index out of range` because it executes
-# `word, freq = tup[0], tup[1]` after splitting on " ". jieba is already at
-# its latest release, so we cannot fix this by upgrading. Instead we self-heal:
-# when AutoModel(...) raises an IndexError that came through jieba, we append
-# " 1" to every malformed line in every jieba_usr_dict under the modelscope
-# cache, then retry AutoModel once. The repair is idempotent (sentinel file)
-# and crash-safe (atomic tmp + os.replace).
-
-
-def _modelscope_cache_root() -> Path | None:
-    """Honour MODELSCOPE_CACHE env var if set and existing, else ~/.cache/modelscope."""
-    env = os.environ.get("MODELSCOPE_CACHE")
-    if env:
-        p = Path(env).expanduser()
-        if p.is_dir():
-            return p
-    default = Path.home() / ".cache" / "modelscope"
-    if default.is_dir():
-        return default
-    return None
-
-
-def _patch_one_jieba_dict(path: Path) -> tuple[bool, int, int]:
-    """Append ' 1' to every non-empty whitespace-free line in *path*.
-
-    Idempotent (sentinel `.jieba_usr_dict.patched` next to the file) and
-    crash-safe (atomic `tmp + os.replace`). On OSError, removes the partial
-    .tmp and re-raises so the caller can decide whether to continue.
-
-    Returns ``(modified, lines_fixed, lines_total)`` where ``modified`` is
-    True iff the file's contents on disk actually changed.
-    """
-    sentinel = path.parent / ".jieba_usr_dict.patched"
-    try:
-        path_mtime = path.stat().st_mtime
-    except OSError:
-        return (False, 0, 0)
-    if sentinel.exists():
-        try:
-            if sentinel.stat().st_mtime >= path_mtime:
-                return (False, 0, 0)
-        except OSError as e:
-            _log("STT", f"jieba dict sentinel stat failed: {sentinel} err={e!r}; proceeding with re-patch")
-
-    content = path.read_text(encoding="utf-8")
-    lines = content.split("\n")
-    fixed = 0
-    total = 0
-    for i, raw in enumerate(lines):
-        stripped = raw.rstrip()
-        if not stripped:
-            continue
-        total += 1
-        if " " not in stripped and "\t" not in stripped:
-            lines[i] = f"{stripped} 1"
-            fixed += 1
-    new_text = "\n".join(lines)
-
-    if fixed == 0:
-        try:
-            sentinel.write_text("v1\n", encoding="utf-8")
-        except OSError as e:
-            _log("STT", f"jieba dict sentinel write failed: {sentinel} err={e!r}")
-        return (False, 0, total)
-
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    try:
-        tmp.write_text(new_text, encoding="utf-8")
-        os.replace(str(tmp), str(path))
-    except OSError as e:
-        _log("STT", f"jieba dict patch failed: {path} err={e!r}")
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError as cleanup_err:
-            _log("STT", f"jieba dict tmp cleanup failed: {tmp} err={cleanup_err!r}")
-        raise
-    try:
-        sentinel.write_text("v1\n", encoding="utf-8")
-    except OSError as e:
-        _log("STT", f"jieba dict sentinel write failed: {sentinel} err={e!r}")
-    return (True, fixed, total)
-
-
-def _patch_funasr_jieba_dicts() -> int:
-    """Discover and repair every malformed jieba_usr_dict under the modelscope cache.
-
-    Discovery is bounded to ``<cache>/hub/models/**/jieba_usr_dict`` and skips
-    symlinks plus any file whose resolved path escapes the cache root.
-    Returns the number of files actually modified (0 if cache is missing,
-    nothing was malformed, or every per-file patch failed).
-    """
-    root = _modelscope_cache_root()
-    if root is None:
-        _log("STT", "jieba dict patch: no modelscope cache found; nothing to do")
-        return 0
-    models_root = root / "hub" / "models"
-    if not models_root.is_dir():
-        _log("STT", f"jieba dict patch: {models_root} does not exist; nothing to do")
-        return 0
-
-    try:
-        cache_resolved = root.resolve()
-    except OSError:
-        cache_resolved = root
-
-    candidates: list[Path] = []
-    for p in models_root.glob("**/jieba_usr_dict"):
-        if not p.is_file():
-            continue
-        if p.is_symlink():
-            continue
-        try:
-            real = p.resolve()
-        except OSError:
-            continue
-        try:
-            real.relative_to(cache_resolved)
-        except ValueError:
-            continue
-        candidates.append(p)
-
-    _log(
-        "STT",
-        f"FunASR AutoModel raised IndexError from jieba; attempting "
-        f"jieba_usr_dict repair on {len(candidates)} candidate(s) under {root}",
-    )
-    modified_count = 0
-    already_count = 0
-    for p in candidates:
-        try:
-            modified, fixed, total = _patch_one_jieba_dict(p)
-        except OSError:
-            continue
-        if modified:
-            _log("STT", f"jieba dict patch: {p} (added freq=1 to {fixed}/{total} lines)")
-            modified_count += 1
-        else:
-            _log("STT", f"jieba dict already patched: {p}")
-            already_count += 1
-    _log(
-        "STT",
-        f"jieba dict patch complete: {modified_count} file(s) modified, "
-        f"{already_count} already up to date",
-    )
-    return modified_count
-
-
-def _indexerror_came_from_jieba(exc: BaseException) -> bool:
-    """True iff *exc*'s traceback contains a frame from ``jieba/__init__.py``."""
-    needle = os.sep + "jieba" + os.sep + "__init__.py"
-    tb = exc.__traceback__
-    while tb is not None:
-        filename = tb.tb_frame.f_code.co_filename or ""
-        if filename.endswith(needle):
-            return True
-        tb = tb.tb_next
-    return False
-
-
-def _load_funasr_automodel(asr_model: str, vad_model: str, punc_model: str,
-                           spk_model: str = ""):
-    """Construct ``funasr.AutoModel`` with self-healing for the jieba dict bug.
-
-    On the first ``IndexError`` whose traceback originates in jieba, patch
-    malformed ``jieba_usr_dict`` files under the modelscope cache and retry
-    once with identical kwargs. If the retry fails, raise the *original*
-    IndexError with the new failure chained via ``raise … from …``.
-
-    ``spk_model`` (e.g. ``"cam++"``) adds speaker diarization: results then
-    carry a ``sentence_info`` list whose entries have a ``spk`` cluster id.
-    """
-    from funasr import AutoModel
-    kwargs = dict(
-        model=asr_model, vad_model=vad_model, punc_model=punc_model,
-        disable_update=True,
-    )
-    if spk_model:
-        kwargs["spk_model"] = spk_model
-    try:
-        return AutoModel(**kwargs)
-    except IndexError as original_err:
-        if not _indexerror_came_from_jieba(original_err):
-            raise
-        n_patched = _patch_funasr_jieba_dicts()
-        if n_patched == 0:
-            _log("STT", "jieba dict patch produced 0 changes; re-raising original IndexError")
-            raise
-        _log("STT", f"Retrying FunASR AutoModel after patching {n_patched} jieba dict(s)")
-        try:
-            return AutoModel(**kwargs)
-        except Exception as retry_err:
-            raise original_err from retry_err
-
-
-def _funasr_cache_key(asr_model: str, vad_model: str, punc_model: str,
-                      spk_model: str = ""):
-    """Key for `_funasr_model_cache`. Stays a 3-tuple without diarization so
-    the batch pipeline and the live-caption refine pass keep SHARING one
-    paraformer-large instance (~1 GB) instead of loading it twice."""
-    base = (asr_model, vad_model, punc_model)
-    return base + (spk_model,) if spk_model else base
-
-
-def _spk_label(spk, order: dict) -> str:
-    """Stable 1-based display label for a FunASR speaker cluster id.
-
-    FunASR hands back ints (0-based) on some versions and strings on others,
-    and clusters are numbered in the order the model happened to find them —
-    so labels are assigned by first appearance in the transcript instead.
-    """
-    key = str(spk)
-    if key not in order:
-        order[key] = len(order) + 1
-    return f"说话人{order[key]}"
-
-
-def _spk_lines(items, offset_s: float = 0.0) -> "list[str]":
-    """Format FunASR diarization output into `[12.3s] [说话人1] …` lines.
-
-    Reads the ``sentence_info`` payload that appears when AutoModel was built
-    with a ``spk_model``. Consecutive sentences from the same speaker merge
-    into one line — one line per sentence would bury the turn structure the
-    notes prompts are supposed to read. Returns ``[]`` when no usable
-    sentence_info is present, so callers can fall back to unlabelled lines
-    rather than losing the transcript to a FunASR version difference.
-    """
-    if not items:
-        return []
-    order: dict = {}
-    lines: list[str] = []
-    cur_label = None
-    cur_start = None
-    cur_texts: list[str] = []
-
-    def _flush():
-        if not cur_texts:
-            return
-        body = "".join(cur_texts).strip()
-        if not body:
-            return
-        if cur_start is not None:
-            lines.append(f"[{cur_start:05.1f}s] [{cur_label}] {body}")
-        else:
-            lines.append(f"[{cur_label}] {body}")
-
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        for sent in (item.get("sentence_info") or []):
-            if not isinstance(sent, dict):
-                continue
-            text = str(sent.get("text") or "").strip()
-            if not text:
-                continue
-            label = _spk_label(sent.get("spk", 0), order)
-            start_s = None
-            try:
-                raw = sent.get("start")
-                if raw is None:
-                    ts = sent.get("timestamp")
-                    raw = ts[0][0] if ts and len(ts[0]) else None
-                if raw is not None:
-                    start_s = float(raw) / 1000.0 + offset_s
-            except (TypeError, ValueError, IndexError):
-                start_s = None
-            if label != cur_label:
-                _flush()
-                cur_label, cur_start, cur_texts = label, start_s, [text]
-            else:
-                if cur_start is None:
-                    cur_start = start_s
-                cur_texts.append(text)
-    _flush()
-    return lines
-
 
 # ── Prompt defaults ──────────────────────────────────────────────────────────
 #
@@ -1287,21 +1003,19 @@ DEFAULT_CONFIG = {
     "llm_timeout": 1200,
     # 校对时单块最大字符数，超出则分块处理
     "polish_chunk_size": 3000,
-    # 校对并发数（同时调用 LLM 的块数），0 = 自动(max(4, cpu核数/2))
-    "polish_max_workers": 4,
-    # 所有校对块同时就绪时（开了区分说话人，或对已有原稿重新校对）的并发数
-    # 见 _polish_workers。2026-12-15 实测 132 分钟会议 25 块：6 路 138.6 s，
-    # 10 路 83.8 s，claude 进程峰值 0.86 → 1.49 GB（纯文本调用，单个约 150 MB）
-    "polish_burst_workers": 10,
+    # 校对并发数（同时调用 LLM 的块数），不论是否区分说话人都按它，0 = 自动(max(4, cpu核数/2))
+    # 2026-12-15 实测 132 分钟会议 25 块：6 路 138.6 s，10 路 83.8 s，
+    # claude 进程峰值 0.86 → 1.49 GB（纯文本调用，单个约 150 MB）
+    "polish_max_workers": 8,
     # 纪要不等校对：转写一结束就用原稿生成纪要，和校对同时跑（见 _EarlyNotes）
     "notes_overlap_polish": False,
     # ── 运行模式 ──────────────────────────────────────────────────────────
     # meeting（会议纪要）| interview（面试总结）
     "mode": "meeting",
     # ── 各环节 provider ───────────────────────────────────────────────────
-    # auto = Apple 芯片用 SenseVoice（GPU / MLX），其他用 SenseVoice（CPU）；
-    # 开了说话人区分（stt.funasr.spk_model）时用 funasr。
-    # 也可写死：sensevoice_mlx | sensevoice | funasr | openai | gemini
+    # auto = Apple 芯片用 SenseVoice（GPU / MLX），其他用 SenseVoice（CPU）。
+    # 也可写死：sensevoice_mlx | sensevoice | openai | gemini
+    # （1.0.3 起不再支持 funasr；旧配置里的 "funasr" 按 auto 处理。）
     "transcribe_provider": "auto",
     "polish_provider": "codex_proxy",
     "meeting_notes_provider": "codex_proxy",
@@ -1313,14 +1027,12 @@ DEFAULT_CONFIG = {
     # ── 实时双语字幕（GUI 录音页；全本地推理）──────────────────────────────
     "live_captions": {
         "enabled": True,           # GUI 字幕面板开关的默认值
-        # 识别链路只有一条：sherpa-onnx 流式 zipformer（中英双语）+ opus-mt 翻译，
-        # 定稿行再用离线 FunASR 大模型做 refine 二次校验。原来的「准确模式」
-        # （FunASR 流式 2pass + NLLB）已移除——它的流式模型是纯中文的，英文会话
-        # 上明显更差。
+        # 识别链路只有一条：sherpa-onnx 流式识别 + 本地翻译，定稿行再用
+        # SenseVoice 整句重识别做 refine 二次校验。
         # 会议主要语言（录音页「识别」下拉框可切换），按 asr_models 选流式识别模型。
         # "en" / "zh" 有完整流程（标点、二次识别、复核）；其他语言（ja ko fr de es pt it ru
         # ar hi th vi nl pl tr uk sv da nb fi cs el he hu ro bg hr sk sl et lv lt）
-        # 只识别 + 翻译，翻译仅 mt_provider="hymt" 支持，其他翻译引擎下不翻译。
+        # 只识别 + 翻译。
         "language": "en",
         # 实时翻译的目标语言："zh" / "en" / "off"（不翻译）。留空 = 中文会议译成英文，其他译成中文。
         # 目标与识别语言相同时整场不翻译（也不加载翻译模型）；双语识别里已是目标语言的行跳过。
@@ -1331,8 +1043,7 @@ DEFAULT_CONFIG = {
         #   "nemotron-3.5-80ms" / "-160ms" / "-320ms" / "-560ms" / "-1120ms"：多语言 Nemotron 3.5
         #     （需要 sherpa-onnx >= 2.0）
         #   "paraformer"：流式 Paraformer 中英双语（叠字少、英文术语认得出）
-        #   "zipformer-2025" / "zipformer-2025-xlarge"：纯中文，几乎认不出英文词；
-        #   "zipformer-2023"：旧的双语模型，远场叠字严重
+        #   （Zipformer 2023 / 2025 已于 1.0.3 移除，旧配置里的这些值读入时按 paraformer 处理）
         # 分块越小出字越早、越耗 CPU。一段 2.5 分钟英文录音实测 WER：nemotron-en-560ms 1.4%，
         # nemotron-3.5 的 560/320/160ms 为 2.6/2.3/2.8%，出字时间相差都在 0.15 s 内。
         "asr_models": {
@@ -1344,24 +1055,16 @@ DEFAULT_CONFIG = {
         # "session" = 锁定为当前会议语言；也可直接填 "ja" / "fr" 等。其他模型忽略此项。
         "nemotron_language": "",
         "asr_model_dir": "",       # 留空 = 按 language 首次使用时自动下载；填了则无视 language
-        "mt_zh_en": "Helsinki-NLP/opus-mt-zh-en",
-        "mt_en_zh": "Helsinki-NLP/opus-mt-en-zh",
         "refine": True,            # 句子定稿后后台用整句模型再识别一遍（补标点、纠错）并替换
-        # 二次识别用哪个模型：
-        #   "sensevoice"（默认）：sherpa-onnx SenseVoice-Small int8，约 230 MB，自带标点，
-        #     不需要 PyTorch。实测（中文会议 19 句 × 6 秒）：加载 0.5 s、内存 +0.45 GB、
-        #     每句 0.13 s / CPU 0.26 s；准确率与 FunASR 互有胜负。不支持热词：3 场会议
-        #     各 5 分钟里热词命中 8 次，FunASR 带热词 12 次、不带 9 次。
-        #   "funasr"：原来的 paraformer-zh + ct-punc（PyTorch），加载 36 s、内存 +2.3 GB、
-        #     每句 1.6 s / CPU 1.75 s；支持热词。
-        # 只影响实时字幕；录音结束后的整场转写仍用 stt.funasr。
-        # 英文（language: "en"）只用 sensevoice 做二次识别，且不整行替换：以流式结果为底，
+        # 二次识别用 sherpa-onnx SenseVoice-Small int8（约 230 MB，自带标点，不需要
+        # PyTorch）。实测（中文会议 19 句 × 6 秒）：加载 0.5 s、内存 +0.45 GB、
+        # 每句 0.13 s / CPU 0.26 s。原来可选的 FunASR（paraformer-zh + ct-punc，
+        # 加载 36 s、内存 +2.3 GB、每句 1.6 s）在 1.0.3 移除。
+        # 英文（language: "en"）的二次识别不整行替换：以流式结果为底，
         # 逐词合并（`_merge_en_refine`）——只采纳被截断词的补全（disas → disasters）、
         # 普通词的更正和句中漏掉的词；人名、全大写缩写（AWS）和热词保留流式写法，
         # 因为直接整行替换时 SenseVoice 会把 AWS 认成 "A"、Camus 认成 "Camu"。
         # 实测（60 秒英文录音 × 8 种分块对齐）：WER 6.0% → 2.2%，每行约 0.4-0.8 s。
-        # 选 "funasr" 时英文不做二次识别（paraformer-zh 是中文模型）。
-        "refine_engine": "sensevoice",
         "sensevoice_threads": 2,
         # 二次校验的最大排队段数（每段约 1.0-1.4 秒）。语速快时超出的段
         # 直接跳过——迟到几十秒的修正没有价值，还会拖住后面的段。
@@ -1483,11 +1186,11 @@ DEFAULT_CONFIG = {
             "recluster_threshold": 0.3,  # 重新聚类的余弦距离阈值，同录音后的 stt.sensevoice.diarize_threshold
             "max_backlog": 3,      # 排队上限，超出的片段跳过识别
         },
-        # 字幕翻译引擎：hymt（默认）= 腾讯 Hy-MT 专用翻译模型（llama.cpp/GGUF），
-        # 中英互译忠实，也是唯一能翻译中英以外语言的引擎，加载失败时自动回退到
-        # marian；marian = opus-mt，最快但质量差、长句会被截断。default 等同 marian。
-        # qwen / nllb 已于 2026-12 移除（实测都不如 Hy-MT3），旧配置里的这两个值
-        # 读入时按 hymt 处理。
+        # 字幕翻译引擎：只有 hymt = 腾讯 Hy-MT 专用翻译模型（llama.cpp/GGUF）。
+        # 加载失败会重试，模型文件缺失或损坏会重新下载（Hugging Face，不通时走
+        # ModelScope）；仍不行时字幕只显示原文，1 分钟后再试。
+        # qwen / nllb（2026-12）和 marian（opus-mt，1.0.3）已移除，旧配置里的
+        # 这些值读入时按 hymt 处理。
         "mt_provider": "hymt",
         # 按句翻译：一行按句末标点切开逐句翻译并缓存，未说完时只需翻最后半句，
         # 定稿时复用已译好的句子。
@@ -1509,19 +1212,15 @@ DEFAULT_CONFIG = {
             "context_lines": 0,    # 传给模型的前文句数（模型卡的上下文翻译模板）；0 = 不传
         },
     },
-    # ── 热词自动维护（方案 A+B；写回本文件的 stt.funasr.hotword）────────────
+    # ── 热词自动维护（方案 A+B；词表存在 hotword.jsonc）────────────────────
+    # 语音识别不用热词：词表只给大模型（校对、纪要、字幕复核）和字幕翻译当术语表。
     "hotwords": {
-        "auto_update": True,       # 纪要/总结生成后自动提取热词并合并进 stt.funasr.hotword
+        "auto_update": True,       # 纪要/总结生成后自动提取热词并合并进 hotword.jsonc
         "rule_extract": True,      # A：规则法（英文缩写/驼峰/含数字词等，无 LLM 开销）
         "llm_extract": True,       # B：LLM 术语提取（复用 meeting_notes_provider，离线阶段执行）
-        # 热词总量上限；超出时最早加入的先被淘汰。
-        # 实测放大的代价（同一段音频，填充随机中文名到指定规模）：
-        #   流式 sherpa：初始化不变(~1s)，解码 20x → 15.6x 实时（1000 时 +28%）
-        #   离线 FunASR：30s 音频 11.6s → 14.2s(1000) → 15.2s(5000)
-        # 性能不是瓶颈，但精度是：5000 个 2 字中文名会造成误替换
-        # （「分眼都在那边」→「分眼都郑娜边」——日常读音被生僻人名抢走）。
-        # 2 字纯中文热词最危险；含 ASCII 或 3 字以上的安全得多。
-        # 1000 是实测下的稳妥上限，继续放大请先用 `captions` 回放做 A/B。
+        # 热词总量上限；超出时最久没出现过的先被淘汰（pinned 不淘汰）。
+        # 整张表会放进每次校对和纪要的提示词，表越长，模型越容易把里面的
+        # 人名当成这次会上的人。
         "max_count": 1000,
     },
     # ── 日程关联（Google 日历 / Notion，经由 Claude MCP 或个人 Codex）──────
@@ -1569,30 +1268,15 @@ DEFAULT_CONFIG = {
             "diarize_min_speaker_secs": 20,  # 一个声纹簇总共说不到这么久就并进最像的人（咳嗽、插话）
             "diarize_threads": 2,
         },
+        # 配置路径是历史遗留（原来给 FunASR 用；FunASR 已在 1.0.3 移除），为了
+        # 旧配置和 hotword.jsonc 不用迁移，保留 stt.funasr 这个名字。
         "funasr": {
-            "workers": 4,               # 并发实例数；0 = 自动（max(2, CPU核数/2)）
-            "chunk_secs": 300,          # 超过此时长自动分块并发（秒），0 = 始终串行
-            "model": "paraformer-zh",   # ASR 模型（首次运行自动下载）
-            "vad_model": "fsmn-vad",    # VAD 分句模型，支持长音频
-            "punc_model": "ct-punc",    # 标点恢复模型
-            # 说话人区分（声纹聚类）。留空 = 关闭；"cam++" = 开启，转写行变成
-            # [12.3s] [说话人1] …。注意：为保证说话人编号全程一致，开启后会
-            # 放弃分块并发、单趟转写，长录音耗时明显变长（约 chunk 并发数倍）。
+            # 「区分说话人」开关：留空 = 关闭；"cam++" = 开启，转写行变成
+            # [12.3s] [说话人1] …（SenseVoice 路径逐句提声纹、整场聚类）。
             "spk_model": "",
+            # 热词（空格分隔）。实际内容在 hotword.jsonc，这里保持空。只进大模型
+            # 提示词（校对、纪要、字幕复核）和字幕翻译的术语表，不做声学偏置。
             "hotword": "",
-            # 传给 FunASR 声学偏置前的过滤阈值（jieba 词频）。只影响 FunASR
-            # 这一条路——实时字幕的 sherpa 和所有大模型提示词仍拿全表。
-            # 实测（同一场会议 11 段共约 440 秒，全表 vs 不传）：9 段输出逐字
-            # 相同、0 个术语被多认对、2 段把本来正确的词改错。拆开测更清楚：
-            # 只传英文相似度精确 1.0000（完全没作用），只传中文把「前面」变成
-            # 「成本」。原因是 FunASR 的 seg_tokenize 把不在模型 30.5 万条英文
-            # 子词词典里的整词编成 <unk>（471 个英文热词里 95 个如此，恰好是
-            # CockroachDB/ClickHouse/BigQuery 这些最值钱的）。
-            # 所以英文一律不传；中文逐字可编码，保留，但剔除日常高频词——
-            # 偏置帮不上（模型本来就认得）只会抢走声学相近的邻词。
-            # 成本=4289 是实测的肇事者；容灾/压测/人名根本不在 jieba 词典里。
-            # 0 = 关闭过滤（传全部中文词）。
-            "hotword_common_cutoff": 1000,              # 热词（空格分隔），提升专有名词识别率
         },
         "openai": {
             "api_key": "",
@@ -1720,29 +1404,6 @@ def _strip_jsonc_comments(text: str) -> str:
     return pattern.sub(lambda m: m.group(0) if m.group(0).startswith('"') else "", text)
 
 
-def _load_hotword_file() -> str:
-    """Read `stt.funasr.hotword` out of hotword.jsonc, or "" if absent.
-
-    Never raises: a hand-broken hotword file must not stop the tool from
-    recording — it just means no contextual biasing this run.
-    """
-    if not HOTWORD_FILE.exists():
-        return ""
-    try:
-        data = json.loads(
-            _strip_jsonc_comments(HOTWORD_FILE.read_text(encoding="utf-8")))
-    except (OSError, json.JSONDecodeError, ValueError) as e:
-        _log("WARN", f"hotword file unreadable, ignoring: "
-                     f"{type(e).__name__}: {e}")
-        return ""
-    if isinstance(data, dict):
-        hw = data.get("hotword")
-        if isinstance(hw, list):          # tolerate a list of terms
-            hw = " ".join(str(t) for t in hw)
-        return (hw or "").strip()
-    return ""
-
-
 def _load_hotword_store() -> dict:
     """Read hotword.jsonc as a store: terms plus per-term bookkeeping.
 
@@ -1824,9 +1485,37 @@ def _load_hotword_file() -> str:
     """Read `stt.funasr.hotword` out of hotword.jsonc, or "" if absent.
 
     Never raises: a hand-broken hotword file must not stop the tool from
-    recording — it just means no contextual biasing this run.
+    recording — it just means an empty glossary this run.
     """
     return " ".join(_load_hotword_store()["terms"]).strip()
+
+
+def _apply_hotword_file(cfg: dict) -> None:
+    """Load hotword.jsonc into the runtime cfg (`stt.funasr.hotword` /
+    `hotword_phrases`).
+
+    Called by `load_config`, and again whenever the list is about to be used
+    or rewritten in a long-running process — a pipeline run, a caption
+    session, `_persist_hotwords` — so an edit made through 「编辑热词表」 takes
+    effect without restarting the app, and the next automatic update merges
+    INTO that edit instead of writing the stale in-memory list over it.
+
+    The file wins when it has terms. When it has none, an inline config.jsonc
+    value is left in place so a legacy setup keeps its list until the next
+    extraction migrates it out (`_persist_hotwords`). Never raises.
+    """
+    store = _load_hotword_store()
+    funasr = cfg.setdefault("stt", {}).setdefault("funasr", {})
+    hw = " ".join(store["terms"]).strip()
+    if hw:
+        funasr["hotword"] = hw
+    if store["phrases"]:
+        # Kept separate from the flat string, which is space-separated and so
+        # cannot hold a multi-word term. Only consumers that can use a phrase
+        # read this (caption MT glossary, caption casing).
+        funasr["hotword_phrases"] = list(store["phrases"])
+    elif hw:
+        funasr.pop("hotword_phrases", None)
 
 
 def _save_hotword_file(hotword: str, store: "dict | None" = None) -> None:
@@ -1884,10 +1573,23 @@ def _save_hotword_file(hotword: str, store: "dict | None" = None) -> None:
     os.replace(tmp, HOTWORD_FILE)
 
 
-# Caption MT engines that were removed (2026-12: Hy-MT3 beat both on real
-# meetings). A config still naming one gets hymt, the default, instead of
-# silently dropping to opus-mt.
-_RETIRED_MT_PROVIDERS = ("qwen", "nllb")
+# Caption MT engines that were removed. qwen / nllb (2026-12): Hy-MT3 beat
+# both on real meetings. marian = opus-mt and its aliases (1.0.3): it was
+# the last user of torch + transformers, ~250 MB of the app and most of the
+# build time, for an engine that cut long lines in half. A config still
+# naming one gets hymt.
+_RETIRED_MT_PROVIDERS = ("qwen", "nllb", "marian", "default", "opus", "opus-mt")
+# FunASR was removed in 1.0.3: a config (or `--provider`) still naming it gets
+# the default local engine instead of an "unknown provider" failure. Configs
+# seeded by 1.0.0 carry "funasr" as their DEFAULT, so this is most users of
+# that version, not a deliberate choice.
+_RETIRED_STT_PROVIDERS = ("funasr",)
+# Streaming Chinese recognizers removed in 1.0.3 (paraformer beat all three
+# on real meetings, see `_SHERPA_ZH_URLS`). A config still naming one gets
+# paraformer instead of a fallback logged on every session and an unknown
+# value appended to the settings dropdown.
+_RETIRED_CAPTION_ASR_MODELS = ("zipformer-2025", "zipformer-2025-xlarge",
+                               "zipformer-2023")
 
 
 def load_config() -> dict:
@@ -1911,19 +1613,19 @@ def load_config() -> dict:
     if (isinstance(_lc, dict) and str(_lc.get("mt_provider") or "")
             .strip().lower() in _RETIRED_MT_PROVIDERS):
         _lc["mt_provider"] = "hymt"
-    # hotword.jsonc wins when it has content; an inline config.jsonc value
-    # still works so an existing setup keeps its list until the next
-    # extraction migrates it out (see _persist_hotwords).
-    _hw_store = _load_hotword_store()
-    hw = " ".join(_hw_store["terms"]).strip()
-    if hw:
-        cfg.setdefault("stt", {}).setdefault("funasr", {})["hotword"] = hw
-    if _hw_store["phrases"]:
-        # Kept separate from the flat string, which is space-separated and so
-        # cannot hold a multi-word term. Only consumers that can use a phrase
-        # read this (caption MT glossary, caption casing).
-        cfg.setdefault("stt", {}).setdefault("funasr", {})[
-            "hotword_phrases"] = list(_hw_store["phrases"])
+    _asr = _lc.get("asr_models") if isinstance(_lc, dict) else None
+    if isinstance(_asr, dict):
+        for _k, _v in list(_asr.items()):
+            if str(_v or "").strip().lower() in _RETIRED_CAPTION_ASR_MODELS:
+                _log("CONFIG", f"live_captions.asr_models.{_k}={_v!r} was "
+                               f"removed in 1.0.3; using 'paraformer'")
+                _asr[_k] = "paraformer"
+    if (str(cfg.get("transcribe_provider") or "").strip().lower()
+            in _RETIRED_STT_PROVIDERS):
+        _log("CONFIG", f"transcribe_provider={cfg['transcribe_provider']!r} "
+                       f"is no longer supported; using 'auto'")
+        cfg["transcribe_provider"] = "auto"
+    _apply_hotword_file(cfg)
     _apply_audio_overrides(cfg)
     return cfg
 
@@ -1993,6 +1695,129 @@ def update_config_values(cfg: dict, updates: "dict[tuple[str, ...], object]") ->
                    f"{[ '.'.join(p) for p in updates ]}")
 
 
+def _replace_jsonc_value(text: str, path: "tuple[str, ...]", value) -> "str | None":
+    """Replace one value in JSONC text in place, multi-line values included.
+
+    `_save_config_preserving_comments` only splices values that sit on their
+    key's line, so a prompt — stored as a multi-line array of lines — would
+    send it to the comment-dropping rewrite, and config.jsonc's comments are
+    what explain each prompt. This finds the key by its object scope, scans
+    the old value with a string- and comment-aware bracket counter, and puts
+    the new value in its place (a list of strings one element per line, at
+    the key's indentation); the rest of the text is untouched, the trailing
+    comma / inline comment included. Returns None when the key is not in the
+    text or the result does not parse back to `value` at `path` — never a
+    guess.
+    """
+    key_re = re.compile(r'^(?P<indent>\s*)"(?P<key>(?:\\.|[^"\\])*)"\s*:\s*')
+    lines = text.splitlines(keepends=True)
+    scope: "list[str]" = []
+    target = None
+    for i, raw in enumerate(lines):
+        line = raw.rstrip("\r\n")
+        m = key_re.match(line)
+        if m:
+            rest = line[m.end():].strip()
+            here = tuple(scope) + (m.group("key"),)
+            if here == tuple(path):
+                target = (i, m)
+                break
+            if rest == "{":
+                scope.append(m.group("key"))
+            continue
+        if re.sub(r"//.*$", "", line).strip().startswith("}") and scope:
+            scope.pop()
+    if target is None:
+        return None
+    i, m = target
+    # Scan the old value from its first character to its end.
+    pos = sum(len(l) for l in lines[:i]) + m.end()
+    depth, in_str, esc, end = 0, False, False, None
+    j = pos
+    while j < len(text):
+        ch = text[j]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+                if depth == 0:
+                    end = j + 1
+                    break
+        elif ch == '"':
+            in_str = True
+        elif depth == 0 and j > pos and ch in ",]} \t\r\n/":
+            end = j  # end of a scalar: comma, closer, space or comment
+            break
+        elif text.startswith("//", j):
+            nl = text.find("\n", j)
+            j = len(text) if nl < 0 else nl
+            continue
+        elif ch in "[{":
+            depth += 1
+        elif ch in "]}":
+            depth -= 1
+            if depth == 0:
+                end = j + 1
+                break
+        j += 1
+    if end is None:
+        return None
+    indent = m.group("indent")
+    if isinstance(value, list) and value and all(isinstance(x, str) for x in value):
+        inner = indent + "  "
+        new_json = "[\n" + ",\n".join(
+            inner + json.dumps(x, ensure_ascii=False) for x in value) + "\n" + indent + "]"
+    else:
+        new_json = json.dumps(value, ensure_ascii=False)
+    new_text = text[:pos] + new_json + text[end:]
+    try:
+        check: object = json.loads(_strip_jsonc_comments(new_text))
+        for k in path:
+            check = check[k]  # type: ignore[index]
+    except (ValueError, KeyError, TypeError):
+        return None
+    return new_text if check == value else None
+
+
+def update_prompt_values(cfg: dict, updates: "dict[tuple[str, ...], str]") -> None:
+    """Save edited prompts — in the running `cfg` and in config.jsonc.
+
+    Each prompt is stored the way config.jsonc ships them, an array of
+    lines, and written with `_replace_jsonc_value` so the file's comments
+    survive. A prompt the file does not carry at all (an old config) goes
+    through `update_config_values` instead. Raises ValueError when the file
+    does not parse — it is never overwritten then."""
+    as_lines = {p: (v or "").split("\n") for p, v in updates.items()}
+    try:
+        text = CONFIG_FILE.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        text = None
+    if text is not None:
+        try:
+            json.loads(_strip_jsonc_comments(text))
+        except (json.JSONDecodeError, ValueError) as e:
+            raise ValueError(f"config.jsonc 无法解析，未写入：{e}") from e
+    missing: "dict[tuple[str, ...], object]" = {}
+    if text is not None:
+        for path, lines_ in as_lines.items():
+            new_text = _replace_jsonc_value(text, path, lines_)
+            if new_text is None:
+                missing[path] = lines_
+            else:
+                text = new_text
+        CONFIG_FILE.write_text(text, encoding="utf-8")
+    else:
+        missing = dict(as_lines)
+    for path, lines_ in as_lines.items():
+        _set_nested(cfg, path, lines_)
+    if missing:
+        update_config_values(cfg, missing)
+    _log("CONFIG", "prompts saved: " + ", ".join(".".join(p) for p in updates))
+
+
 # The settings form (配置 → 常用设置): the handful of options people actually
 # change, as controls instead of JSONC. Everything else stays in the advanced
 # editor. Rows are (kind, config path, label id, choices):
@@ -2011,7 +1836,7 @@ _SETTINGS_SPEC = (
     )),
     ("stt", (
         ("combo", ("transcribe_provider",), "engine",
-         ("auto", "sensevoice_mlx", "sensevoice", "funasr")),
+         ("auto", "sensevoice_mlx", "sensevoice")),
         ("spk", ("stt", "funasr", "spk_model"), "spk", None),
     )),
     ("captions", (
@@ -2020,7 +1845,6 @@ _SETTINGS_SPEC = (
         ("combo", ("live_captions", "asr_models", "en"), "asr_en", ()),
         ("combo", ("live_captions", "asr_models", "zh"), "asr_zh", ()),
         ("combo", ("live_captions", "asr_models", "other"), "asr_other", ()),
-        ("combo", ("live_captions", "mt_provider"), "mt", ("hymt", "marian")),
         ("switch", ("live_captions", "refine"), "refine", None),
         ("switch", ("live_captions", "speaker_id", "enabled"), "speaker", None),
         ("switch", ("live_captions", "review", "enabled"), "review", None),
@@ -2130,7 +1954,7 @@ def _save_config_preserving_comments(cfg: dict) -> bool:
          know each key's current value.
       2. Diff the parsed existing dict against `cfg` and collect a list of
          ``(path, new_value)`` leaf changes. ``path`` is a tuple of keys
-         from root, e.g. ``("stt", "funasr", "workers")``.
+         from root, e.g. ``("stt", "funasr", "spk_model")``.
       3. Walk the file line by line. Track the scope (a stack of dict
          keys) by recognising ``"key": {`` as a scope-open and a leading
          ``}`` on a stripped line as a scope-close.
@@ -4046,6 +3870,10 @@ class MultiStreamRecorder:
         # _streams — eliminates the race where _monitor_iteration's _try_open
         # resets _frames mid-stop, discarding captured audio.
         self._monitor_thread: "threading.Thread | None" = None
+        # Where the WAV will be saved, if known at start: the audio is then
+        # written to `.<name>.part` beside it WHILE recording (`_spool_tick`).
+        self.spool_path: "Path | None" = None
+        self._spool_reset()
 
     def _emit_warning(self, code: str):
         if code in self.warnings:
@@ -4178,6 +4006,10 @@ class MultiStreamRecorder:
             if not self.recording:
                 break
             self._monitor_iteration()
+            try:
+                self._spool_tick()
+            except Exception as e:
+                _log("ERR", f"spool tick: {type(e).__name__}: {e}")
 
     def _stale_streams(self) -> "list[str]":
         """Open streams whose device vanished from CoreAudio or came back as a
@@ -4361,6 +4193,7 @@ class MultiStreamRecorder:
         self._frames = {}
         self._rms = {}
         self._ca_ids = {}
+        self._spool_reset()
         self.skipped = []
         self.warnings = []
         _hotplug_event.clear()  # don't fire on stale events from before start
@@ -4439,6 +4272,103 @@ class MultiStreamRecorder:
     # Frames per block when streaming the WAV out (~10 s at 48 kHz).
     _SAVE_BLOCK_FRAMES = 480_000
 
+    # Write to the .part file once both roles have this much audio in common
+    # (~1 s at 48 kHz). The monitor wakes at least once a second.
+    _SPOOL_MIN_FRAMES = 48_000
+
+    def _spool_reset(self) -> None:
+        self._spool_wf = None                 # open wave.Wave_write, or None
+        self._spool_tmp: "Path | None" = None
+        self._spool_frames = 0                # stereo frames already on disk
+        self._spool_failed = False
+        # Per ROLE (index into `wanted`), mono float32 already taken off the
+        # frame lists but not yet written because the other role was shorter.
+        self._spool_rest = [np.empty(0, np.float32), np.empty(0, np.float32)]
+
+    @staticmethod
+    def _spool_part_path(path: Path) -> Path:
+        """`.20261216_140310.x.wav.part` beside the final file: hidden, and
+        without a `.wav` suffix, so nothing can transcribe, rename or delete
+        it. History recognises it (`_scan_meeting_artifacts` → `recording`)
+        and lists the meeting as 录音中 with its actions disabled."""
+        return path.with_name(f".{path.name}.part")
+
+    def _wav_open(self, path: Path):
+        wf = wave.open(str(path), "wb")
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(self.sample_rate)
+        return wf
+
+    @staticmethod
+    def _wav_write(wf, lb, rb) -> int:
+        n = min(len(lb), len(rb))
+        if n == 0:
+            return 0
+        o = np.empty((n, 2), dtype=np.int16)
+        for col, src in ((0, lb), (1, rb)):
+            s = np.clip(src[:n], -1.0, 1.0)
+            s *= 32767
+            o[:, col] = s                    # float → int16 truncates, as astype did
+        wf.writeframes(o.tobytes())
+        return n
+
+    def _spool_tick(self) -> None:
+        """Write the audio both roles have in common to the .part file.
+
+        Runs on the monitor thread only, the same thread that rebuilds
+        streams and carries frames across device swaps, so it never races
+        those list reshuffles; against the PortAudio callbacks it only takes
+        a snapshot length and deletes that prefix (the callbacks only append).
+        Pairs by ROLE exactly as `save` does — left = wanted[0], right =
+        wanted[1], each from the start of its list — so the file is the same
+        one `save` would have written at stop, just written earlier.
+
+        Why: `save` used to write the whole session at stop. A 134-minute
+        recording (2026-12-16) took 13.2 s behind 「正在保存录音…」 — ~6 s
+        of it measured on synthetic data, the rest reading back ~3 GB of
+        float32 kept in RAM for two hours that macOS had compressed or swapped
+        out alongside the caption models. Spooled, stop only writes the last
+        second, the RAM never holds more than a few seconds, and a crash
+        leaves a playable file (wave patches the header on every write;
+        `_recover_orphan_recordings` renames it at the next launch).
+        """
+        if (not self.recording or self.spool_path is None
+                or self._spool_failed or len(self.wanted) < 2):
+            return
+        lists = [self._frames.get(d) for d in self.wanted[:2]]
+        snap = [len(l) if l else 0 for l in lists]
+        avail = [len(self._spool_rest[i])
+                 + sum(len(c) for c in lists[i][:snap[i]]) if snap[i]
+                 else len(self._spool_rest[i]) for i in range(2)]
+        if min(avail) < self._SPOOL_MIN_FRAMES:
+            return
+        bufs = []
+        for i in range(2):
+            parts = [self._spool_rest[i]] if len(self._spool_rest[i]) else []
+            if snap[i]:
+                parts += [c.mean(axis=1) if c.ndim > 1 else c
+                          for c in lists[i][:snap[i]]]
+                del lists[i][:snap[i]]
+            bufs.append(np.concatenate(parts).astype(np.float32, copy=False))
+        n = min(len(bufs[0]), len(bufs[1]))
+        try:
+            if self._spool_wf is None:
+                tmp = self._spool_part_path(self.spool_path)
+                self._spool_wf = self._wav_open(tmp)
+                self._spool_tmp = tmp
+                _log("REC", f"spool: writing to {tmp.name}")
+            self._spool_frames += self._wav_write(self._spool_wf, bufs[0], bufs[1])
+            self._spool_rest = [bufs[0][n:].copy(), bufs[1][n:].copy()]
+        except Exception as e:
+            # Keep the unwritten audio in memory; `save` writes it at stop
+            # (into the same file when one was opened, so earlier audio
+            # already on disk is kept too).
+            self._spool_failed = True
+            self._spool_rest = bufs
+            _log("ERR", f"spool write failed, finishing at stop instead: "
+                        f"{type(e).__name__}: {e}")
+
     @staticmethod
     def _iter_mono_blocks(frames: list, block: int):
         """Yield the device's audio as mono float32 arrays of exactly
@@ -4463,22 +4393,27 @@ class MultiStreamRecorder:
             yield np.concatenate(pending)
 
     def save(self, path: Path) -> bool:
-        """Write the recording as 16-bit stereo, streaming block by block.
+        """Finish the recording as 16-bit stereo at `path`.
 
-        The old version concatenated the whole session and then made several
-        full-size float copies (column_stack, clip, scale, astype, tobytes).
-        An 83-minute recording is 240 M frames per device, so that peaked at
-        ~7.5 GB of transient memory — measured 906 MB for 10 minutes — and on
-        a 16 GB machine already holding the caption models it swapped: the
-        log shows 25 s between `closed 2 streams` and `save:` for that
-        session, all of it on the Qt thread. Streaming keeps the peak at one
-        block regardless of length.
+        With `spool_path` set, most of it is already on disk (`_spool_tick`):
+        this writes what is left — about a second — and renames the .part
+        file into place. Without it (CLI tests, a recorder whose path was
+        unknown at start, a single-device recording) it writes everything
+        here, streaming block by block: the old whole-array version peaked at
+        ~7.5 GB of transient float copies for an 83-minute recording and the
+        log showed 25 s between `closed 2 streams` and `save:`.
         """
-        # 按 wanted 顺序收集各路音频（保证 L/R 声道语义）
+        spooled = self._spool_frames > 0
+        # 按 wanted 顺序收集各路音频（保证 L/R 声道语义）。A role whose audio
+        # has all been spooled is present but empty, not "never recorded".
         channels = []
-        for device in self.wanted:
-            frames = self._frames.get(device, [])
-            channels.append(frames if frames else None)  # None = 该设备未录到任何数据
+        for i, device in enumerate(self.wanted):
+            frames = list(self._frames.get(device, []))
+            rest = self._spool_rest[i] if i < 2 else np.empty(0, np.float32)
+            if len(rest):
+                frames.insert(0, rest)
+            present = bool(frames) or (spooled and i < 2)
+            channels.append(frames if present else None)  # None = 该设备未录到任何数据
 
         # Surface partial-capture as labelled warnings (mic / system not opened).
         for device, ch in zip(self.wanted, channels):
@@ -4488,12 +4423,15 @@ class MultiStreamRecorder:
                     self._emit_warning(code)
 
         valid = [c for c in channels if c is not None]
-        if not valid:
+        if not valid and not spooled:
+            self._spool_reset()
             return False
 
         # (left, right) sources; the same list twice duplicates a lone channel.
         if len(valid) == 1:
             left = right = valid[0]
+        elif not valid:
+            left = right = []
         else:
             c0, c1 = channels[0], channels[1]
             if c0 is None:
@@ -4504,35 +4442,34 @@ class MultiStreamRecorder:
                 left, right = c0, c1
 
         block = self._SAVE_BLOCK_FRAMES
-        total = 0
-        with wave.open(str(path), "wb") as wf:
-            wf.setnchannels(2)
-            wf.setsampwidth(2)
-            wf.setframerate(self.sample_rate)
-            out = np.empty((block, 2), dtype=np.int16)
+        wf, tmp = self._spool_wf, self._spool_tmp
+        total = self._spool_frames
+        if wf is None:
+            wf = self._wav_open(path)
+        try:
             lit = self._iter_mono_blocks(left, block)
             rit = lit if right is left else self._iter_mono_blocks(right, block)
             for lb in lit:
                 rb = lb if right is left else next(rit, None)
                 if rb is None:
                     break                      # shorter channel ended: trim
-                n = min(len(lb), len(rb))
-                if n == 0:
-                    break
-                o = out[:n]
-                for col, src in ((0, lb), (1, rb)):
-                    s = np.clip(src[:n], -1.0, 1.0)
-                    s *= 32767
-                    o[:, col] = s              # float → int16 truncates, as astype did
-                wf.writeframes(o.tobytes())
+                n = self._wav_write(wf, lb, rb)
                 total += n
                 if n < block:
                     break
+        finally:
+            wf.close()
+            if tmp is not None:
+                try:
+                    os.replace(tmp, path)
+                except OSError:
+                    shutil.move(str(tmp), str(path))   # different volume
+            self._spool_reset()
 
         _log(
             "REC",
             f"save: path={path.name} channels={2} frames={total} "
-            f"warnings={self.warnings}",
+            f"spooled={'yes' if spooled else 'no'} warnings={self.warnings}",
         )
         return True
 
@@ -4970,10 +4907,6 @@ def _caption_endpoint_rules(lc_cfg: dict) -> dict:
 
 _SHERPA_RELEASE_BASE = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/")
-_SHERPA_ZIPFORMER_URL = (
-    _SHERPA_RELEASE_BASE
-    + "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20.tar.bz2"
-)
 # Chinese captions (`language: "zh"`), picked by `live_captions.asr_models.zh`.
 # Measured 2026-10-30 on four real recordings from the built-in mic (45 s
 # test, 4-min meeting, 4-min book talk, 4-min zh/en code-switching), CER
@@ -4995,14 +4928,12 @@ _SHERPA_ZIPFORMER_URL = (
 # CER is flattered by a same-family reference; the repeat and English counts
 # are not. No model gets hotword biasing any more (measured: it made the
 # 2023 zipformer WORSE, 31 → 44 % on the test clip; paraformer can't bias).
+# The three zipformers were removed in 1.0.3 — nothing but the settings
+# dropdown offered them; `_RETIRED_CAPTION_ASR_MODELS` maps an old config
+# value to paraformer.
 _SHERPA_ZH_URLS = {
     "paraformer": _SHERPA_RELEASE_BASE
     + "sherpa-onnx-streaming-paraformer-bilingual-zh-en.tar.bz2",
-    "zipformer-2025": _SHERPA_RELEASE_BASE
-    + "sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30.tar.bz2",
-    "zipformer-2025-xlarge": _SHERPA_RELEASE_BASE
-    + "sherpa-onnx-streaming-zipformer-zh-xlarge-int8-2025-06-30.tar.bz2",
-    "zipformer-2023": _SHERPA_ZIPFORMER_URL,
 }
 _CAPTION_ZH_MODEL_DEFAULT = "paraformer"
 # English captions: NVIDIA Nemotron Speech Streaming EN 0.6B (Jan 2026), the
@@ -5056,10 +4987,6 @@ _CAPTION_ASR_CHOICES = {
 }
 _CAPTION_ASR_LABELS = {
     "paraformer": ("Paraformer 中英双语", "Paraformer zh+en"),
-    "zipformer-2025": ("Zipformer 2025 纯中文", "Zipformer 2025, Chinese only"),
-    "zipformer-2025-xlarge": ("Zipformer 2025 xlarge 纯中文",
-                              "Zipformer 2025 xlarge, Chinese only"),
-    "zipformer-2023": ("Zipformer 2023 旧双语", "Zipformer 2023, old zh+en"),
 }
 
 
@@ -5170,31 +5097,20 @@ def _caption_translate_to(lc_cfg: dict) -> str:
     return "en" if _caption_language(lc_cfg) == "zh" else "zh"
 
 
-# MT backends that can translate FROM a language other than en / zh. HY-MT
-# is Tencent's ZH<=>XX model (33 languages) and takes only a target in its
-# prompt; opus-mt is wired for zh<->en only.
-_CAPTION_MT_MULTILINGUAL = ("hymt",)
-
-
 def _caption_mt_active(lc_cfg: dict) -> bool:
-    """Whether this session translates at all: not "off", not into the
-    language being recognized (an English meeting with English captions),
-    and — for a language beyond en / zh — only with a backend that can
-    translate from it (`_CAPTION_MT_MULTILINGUAL`)."""
+    """Whether this session translates at all: not "off" and not into the
+    language being recognized (an English meeting with English captions).
+    Every recognition language can be translated: Hy-MT (the only engine
+    since 1.0.3) is Tencent's ZH<=>XX model, 33 languages."""
     target = _caption_translate_to(lc_cfg)
     lang = _caption_language(lc_cfg)
-    if target == "off" or target == lang:
-        return False
-    if lang not in _CAPTION_CORE_LANGUAGES:
-        provider = (lc_cfg.get("mt_provider") or "default").strip().lower()
-        return provider in _CAPTION_MT_MULTILINGUAL
-    return True
+    return not (target == "off" or target == lang)
 
 
 def _caption_mt_wanted(text: str, lc_cfg: dict) -> bool:
     """Whether this LINE needs translating. Every backend picks its direction
     by sniffing the line, so skipping lines already in the target language is
-    all it takes to pin the direction — the bilingual zipformer emits English
+    all it takes to pin the direction — the bilingual paraformer emits English
     lines in a Chinese session, and translating those "into English" would
     just send them to Chinese."""
     if not _caption_mt_active(lc_cfg):
@@ -5284,7 +5200,7 @@ def _close_llm_backend(backend, timeout: float) -> bool:
     with context translation, whose calls run longer). So wait for its lock
     — one call is a few seconds at most — and if it never frees up, skip
     the close: at exit the teardown assert is the lesser evil than a hang.
-    Backends without a llama model (sherpa, Marian) report True: dropping
+    Backends without a llama model (sherpa) report True: dropping
     the reference is all they need.
     """
     llm = getattr(backend, "_llm", None)
@@ -5322,9 +5238,7 @@ def _release_caption_models() -> "list[str]":
       - HY-MT: ~1.2 GB returned each time, reload 0.2-0.9 s;
       - the sherpa recognizer: almost nothing returned (onnxruntime's memory
         stays with the allocator) while each reload grew the process ~100 MB,
-        so releasing it costs reload time and memory;
-      - refine's paraformer-large (`_funasr_model_cache`, shared with the
-        offline pipeline): a 27 s reload.
+        so releasing it costs reload time and memory.
     The caller must make sure no caption engine is running — the GUI calls
     this on the Qt thread, which is also where recording and captions start,
     so nothing can load a model concurrently. Returns what was released.
@@ -5410,14 +5324,6 @@ def _caption_tidy_zh(text: str) -> str:
     return text
 
 
-# Decoding guards for the Marian caption backend. Greedy
-# decoding (num_beams=1, chosen for latency) degenerates into loops when the
-# ASR hands it noise; forbidding any repeated 6-token n-gram plus a mild
-# penalty stops it at the source, before the display-layer collapse.
-_MT_NO_REPEAT_NGRAM = 6
-_MT_REPETITION_PENALTY = 1.15
-
-
 def _collapse_mt_repeats(text: str) -> str:
     """Collapse degenerate repetition in MT output.
 
@@ -5450,38 +5356,6 @@ def _collapse_mt_repeats(text: str) -> str:
         for n in range(3, 0, -1):       # short ones need 3+
             text = re.sub(r"(.{%d})\1{2,}" % n, r"\1", text)
     return re.sub(r"[ \t]{2,}", " ", text).strip()
-
-
-def _caption_fix_case(text: str, hotwords: "list[str] | None" = None) -> str:
-    """Normalize SHOUTED English from the streaming ASR into sentence case.
-
-    The fast-mode zipformer emits English in all caps ("AND THEN OKAY WERE
-    CON YEAH"), which reads as shouting next to the mixed-case lines the
-    refine pass produces for the same session. Only touches text that is
-    genuinely all-caps: a line with any lowercase is left alone, so
-    deliberate acronyms in normal text ("GKE 集群") never get downcased.
-
-    Known hotwords keep their configured casing (`ChatOps`, `gVisor`), and
-    the standalone pronoun "I" stays capitalized.
-    """
-    if not text:
-        return text
-    uppers = [c for c in text if c.isascii() and c.isalpha() and c.isupper()]
-    if len(uppers) < 3 or any(
-            c.isascii() and c.isalpha() and c.islower() for c in text):
-        return text
-    out = text.lower()
-    for w in (hotwords or []):
-        if len(w) < 2 or not any(c.isascii() and c.isalpha() for c in w):
-            continue
-        out = re.sub(r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(w.lower()),
-                     w, out)
-    out = re.sub(r"(?<![A-Za-z0-9'])i(?![A-Za-z0-9'])", "I", out)
-    out = re.sub(r"\bi'(m|ll|ve|d)\b", lambda m: "I'" + m.group(1), out)
-    # Sentence case: first letter of the line and after . ! ?
-    out = re.sub(r"(^|[.!?]\s+)([a-z])",
-                 lambda m: m.group(1) + m.group(2).upper(), out)
-    return out
 
 
 # Interjections that carry no content even as a whole line. Distinct from
@@ -6368,7 +6242,7 @@ def _caption_download(url: str, dest: Path) -> None:
     Plain urllib uses the interpreter's default SSL context, which on
     python.org macOS builds has no CA certificates wired in ("Install
     Certificates.command" never run) → CERTIFICATE_VERIFY_FAILED. certifi
-    ships with transformers/modelscope, so prefer its bundle and keep the
+    (requirements.txt) carries a current CA bundle, so prefer it and keep the
     default context only as fallback. Never disables verification.
     """
     import ssl
@@ -6401,10 +6275,14 @@ def _caption_download(url: str, dest: Path) -> None:
                              done // (1024 * 1024), total // (1024 * 1024))
                     except Exception as e:   # UI observer; never breaks a download
                         _log("CAPTION", f"download hook: {type(e).__name__}: {e}")
+    # A dropped connection can end the stream early without an exception;
+    # callers rename .part into place on return, so a short file would be
+    # taken for a complete model.
+    if total and done < total:
+        raise OSError(f"download truncated: {done} of {total} bytes ({url})")
 
 
-def _ensure_sherpa_model(url: str = _SHERPA_ZIPFORMER_URL,
-                         marker: str = "tokens.txt") -> Path:
+def _ensure_sherpa_model(url: str, marker: str = "tokens.txt") -> Path:
     """Download + extract a sherpa model once; returns model dir. `marker` is
     the file whose presence means the extraction is complete."""
     models_dir = CONFIG_DIR / "models"
@@ -6436,30 +6314,76 @@ def _ensure_sherpa_model(url: str = _SHERPA_ZIPFORMER_URL,
     return target
 
 
-def _ensure_mt_gguf(repo: str, filename: str, label: str = "hymt") -> Path:
-    """Download the caption-MT GGUF once into CONFIG_DIR/models.
+# ModelScope mirrors of the caption-MT GGUFs: the same file (size and sha256
+# matched Hugging Face's LFS oid, checked 2026-12-16), reachable where
+# huggingface.co is not.
+_GGUF_MODELSCOPE_REPOS = {
+    "tencent/Hy-MT3-1.8B-GGUF": "Tencent-Hunyuan/Hy-MT3-1.8B-GGUF",
+}
 
-    Uses the HF `resolve` URL through `_caption_download` (certifi CA
-    bundle, progress logging) instead of huggingface_hub so the download
-    path is identical to the sherpa model's. Honours HF_ENDPOINT for
-    mirror setups.
+
+def _gguf_sources(repo: str, filename: str) -> "list[tuple[str, str]]":
+    hf = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
+    out = [("Hugging Face", f"{hf}/{repo}/resolve/main/{filename}")]
+    ms = _GGUF_MODELSCOPE_REPOS.get(repo)
+    if ms:
+        out.append(("ModelScope",
+                    f"https://modelscope.cn/models/{ms}/resolve/master/{filename}"))
+    return out
+
+
+def _gguf_header_ok(path: Path) -> bool:
+    """Starts with the GGUF magic. Catches an HTML error page or a file
+    some other tool overwrote; truncation is caught by `_caption_download`."""
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == b"GGUF"
+    except OSError:
+        return False
+
+
+def _ensure_mt_gguf(repo: str, filename: str, label: str = "hymt",
+                    refresh: bool = False) -> Path:
+    """The caption-MT GGUF in CONFIG_DIR/models, downloading it when missing.
+
+    A file that is gone (deleted, or a models folder cleaned up) is simply
+    downloaded again; one that is not a GGUF, or `refresh=True` (the caller
+    could not load it twice), is deleted and downloaded again. Tries Hugging
+    Face (HF_ENDPOINT honoured) and then the ModelScope mirror, through
+    `_caption_download` (certifi CA bundle, progress, truncation check).
     """
     models_dir = CONFIG_DIR / "models"
     models_dir.mkdir(parents=True, exist_ok=True)
     target = models_dir / filename
     if target.exists():
-        return target
-    endpoint = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
-    url = f"{endpoint}/{repo}/resolve/main/{filename}"
+        if refresh:
+            _log("WARN", f"{label} MT model {filename} failed to load; "
+                         f"downloading it again")
+            target.unlink(missing_ok=True)
+        elif _gguf_header_ok(target):
+            return target
+        else:
+            _log("WARN", f"{label} MT model {filename} is not a GGUF file; "
+                         f"downloading it again")
+            target.unlink(missing_ok=True)
     tmp = models_dir / (filename + ".part")
-    _log("CAPTION", f"downloading {label} MT model ({url})")
-    try:
-        _caption_download(url, tmp)
-        os.replace(tmp, target)
-    finally:
-        tmp.unlink(missing_ok=True)
-    _log("CAPTION", f"{label} MT model ready at {target}")
-    return target
+    errors = []
+    for name, url in _gguf_sources(repo, filename):
+        _log("CAPTION", f"downloading {label} MT model from {name} ({url})")
+        try:
+            _caption_download(url, tmp)
+            if not _gguf_header_ok(tmp):
+                raise OSError("downloaded file is not a GGUF model")
+            os.replace(tmp, target)
+            _log("CAPTION", f"{label} MT model ready at {target}")
+            return target
+        except Exception as e:
+            errors.append(f"{name}: {type(e).__name__}: {e}")
+            _log("WARN", f"{label} MT download from {name} failed: "
+                         f"{type(e).__name__}: {e}")
+        finally:
+            tmp.unlink(missing_ok=True)
+    raise RuntimeError(f"{filename} 下载失败（" + "；".join(errors) + "）")
 
 
 # ── First-use model downloads ────────────────────────────────────────────────
@@ -6536,17 +6460,11 @@ class _SenseVoiceRefine:
         return "" if _REFINE_FOREIGN_SCRIPT.search(text) else text
 
 
-def _caption_refine_engine(lc_cfg: dict) -> str:
-    e = str(lc_cfg.get("refine_engine") or "sensevoice").strip().lower()
-    return e if e in ("sensevoice", "funasr") else "sensevoice"
-
-
 def _caption_refine_on(lc_cfg: dict) -> bool:
-    """Whether finalized lines get the offline second pass.
+    """Whether finalized lines get the offline second pass (SenseVoice).
 
-    Chinese: either engine. English: SenseVoice only — the funasr engine is
-    paraformer-zh, which corrupted 53 of 56 English lines on a real session.
-    SenseVoice is multilingual; on a 60 s English clip replayed at 8 chunk
+    Chinese and English only. SenseVoice is multilingual; on a 60 s English
+    clip replayed at 8 chunk
     alignments it cut Nemotron's WER 6.0 -> 5.0 % (it hears whole words the
     streaming model truncates, "disas" -> "disasters"), and its own errors —
     names — are undone by `_merge_en_refine`."""
@@ -6555,9 +6473,7 @@ def _caption_refine_on(lc_cfg: dict) -> bool:
     lang = _caption_language(lc_cfg)
     if lang == "zh":
         return True
-    if lang != "en":
-        return False    # no refine model / merge rules for other languages yet
-    return _caption_refine_engine(lc_cfg) == "sensevoice"
+    return lang == "en"   # no merge rules for other languages yet
 
 
 # Audio from the end of the previous line prepended to an English refine:
@@ -6746,25 +6662,16 @@ def _merge_en_refine(stream: str, refined: str,
     return " ".join(out)
 
 
-# FunASR short name → (ModelScope id, display name, MB). Mirrors funasr's own
-# download/name_maps_from_hub.py for the names this tool configures.
-_FUNASR_MODEL_INFO = {
-    "paraformer-zh": ("iic/speech_seaco_paraformer_large_asr_nat-zh-cn-16k-"
-                      "common-vocab8404-pytorch", "paraformer-large", 950),
-    "fsmn-vad": ("iic/speech_fsmn_vad_zh-cn-16k-common-pytorch", "FSMN-VAD", 4),
-    "ct-punc": ("iic/punc_ct-transformer_cn-en-common-vocab471067-large",
-                "CT-Punc", 1100),
-    "cam++": ("iic/speech_campplus_sv_zh-cn_16k-common", "cam++", 28),
-}
 # Streaming caption models, keyed by archive stem → (display name, MB).
 # English caption punctuation. The Nemotron streaming recognizer hardly
 # punctuates conversational speech: a 150 s English meeting replay gave 4
 # marks across 18 lines, and none at a line end (the endpoint fires on
 # silence, before the model would emit the period). Chinese lines get theirs
-# from the refine pass's ct-punc; English skips the funasr refine (paraformer-zh corrupts
-# English), so English lines were one unbroken run of words.
+# from the SenseVoice refine pass; English lines kept only the merged words of
+# their refine, so they were one unbroken run of words.
 # Measured on the same 18 lines:
-#   * FunASR ct-punc (the zh refine model, PyTorch): good sentence breaks but
+#   * FunASR ct-punc (then the zh refine model, PyTorch; FunASR is gone since
+#     1.0.3): good sentence breaks but
 #     splits words it does not know ("Y eah", "G oo gle ,,"), rewrites
 #     acronyms ("AWS" -> "Aws"), ~620 ms/line and +1.8 GB RSS. Rejected.
 #   * sherpa-onnx online-punct-en (CNN-BiLSTM, int8): 7 ms/line, +41 MB.
@@ -6918,12 +6825,6 @@ def _load_en_punct() -> "_EnCaptionPunct":
 _SHERPA_MODEL_INFO = {
     "sherpa-onnx-streaming-paraformer-bilingual-zh-en":
         ("Streaming Paraformer zh-en", 230),
-    "sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30":
-        ("Zipformer zh 2025", 160),
-    "sherpa-onnx-streaming-zipformer-zh-xlarge-int8-2025-06-30":
-        ("Zipformer zh xlarge 2025", 740),
-    "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20":
-        ("Zipformer zh-en 2023", 530),
     **{f"sherpa-onnx-nemotron-speech-streaming-en-0.6b-{ms}ms-int8-2026-04-25":
        ("Nemotron Speech EN 0.6B", 630) for ms in (80, 160, 560, 1120)},
     **{f"sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-{ms}ms-int8-2026-06-11":
@@ -6933,10 +6834,6 @@ _SHERPA_MODEL_INFO = {
 _GGUF_MODEL_INFO = {
     "Hy-MT3-1.8B-Q4_K_M.gguf": ("Hy-MT3 1.8B", 1350),
     "HY-MT1.5-1.8B-Q4_K_M.gguf": ("HY-MT 1.5 1.8B", 1100),
-}
-_HF_MODEL_INFO = {
-    "Helsinki-NLP/opus-mt-zh-en": ("opus-mt zh→en", 300),
-    "Helsinki-NLP/opus-mt-en-zh": ("opus-mt en→zh", 300),
 }
 _MODEL_WEIGHT_SUFFIXES = (".pt", ".bin", ".onnx", ".safetensors")
 
@@ -6950,40 +6847,6 @@ def _dir_has_weights(d: Path) -> bool:
             for p in d.iterdir())
     except OSError:
         return False
-
-
-def _funasr_model_missing(name: str) -> "tuple[str, int] | None":
-    """(display name, MB) when the FunASR model `name` still has to be
-    downloaded, else None. A local directory, or a name this table does not
-    know and that is not a hub id, is assumed present — better no notice
-    than a wrong one."""
-    name = (name or "").strip()
-    if not name or Path(name).expanduser().is_dir():
-        return None
-    mid, label, mb = _FUNASR_MODEL_INFO.get(
-        name, (name, name.rsplit("/", 1)[-1], 0))
-    if "/" not in mid:
-        return None
-    env = os.environ.get("MODELSCOPE_CACHE")
-    root = Path(env).expanduser() if env else Path.home() / ".cache" / "modelscope"
-    if any(_dir_has_weights(d) for d in (root / "hub" / "models" / mid,
-                                         root / "hub" / mid)):
-        return None
-    return label, mb
-
-
-def _hf_model_missing(repo: str) -> "tuple[str, int] | None":
-    hub = os.environ.get("HF_HUB_CACHE") or str(
-        Path(os.environ.get("HF_HOME") or Path.home() / ".cache" / "huggingface")
-        / "hub")
-    snaps = Path(hub).expanduser() / ("models--" + repo.replace("/", "--")) / "snapshots"
-    try:
-        cached = any(_dir_has_weights(s) for s in snaps.iterdir())
-    except OSError:          # no snapshots dir yet = not downloaded
-        cached = False
-    if cached:
-        return None
-    return _HF_MODEL_INFO.get(repo, (repo.rsplit("/", 1)[-1], 0))
 
 
 def _gguf_model_missing(sub: dict, default_file: str) -> "tuple[str, int] | None":
@@ -7009,12 +6872,7 @@ def _models_missing_for_transcription(cfg: dict) -> "list[tuple[str, int]]":
     provider = _resolve_transcribe_provider(cfg.get("transcribe_provider"), cfg)
     if provider in _LOCAL_STT:
         return _models_missing_for_local_stt(provider, _diarize_on(cfg))
-    if provider != "funasr":
-        return []
-    f = _deep_merge(DEFAULT_CONFIG["stt"], cfg.get("stt", {})).get("funasr", {})
-    return _dedupe_models(_funasr_model_missing(n) for n in (
-        f.get("model", "paraformer-zh"), f.get("vad_model", "fsmn-vad"),
-        f.get("punc_model", "ct-punc"), f.get("spk_model", "")))
+    return []
 
 
 def _models_missing_for_captions(cfg: dict, lc_cfg: dict) -> "list[tuple[str, int]]":
@@ -7031,24 +6889,10 @@ def _models_missing_for_captions(cfg: dict, lc_cfg: dict) -> "list[tuple[str, in
                      / "model.int8.onnx").exists()):
         items.append(_SHERPA_MODEL_INFO[_EN_PUNCT_STEM])
     if _caption_mt_active(lc_cfg):
-        provider = (lc_cfg.get("mt_provider") or "default").strip().lower()
-        if provider in ("hymt", "hy-mt") + _RETIRED_MT_PROVIDERS:
-            items.append(_gguf_model_missing(lc_cfg.get("hymt") or {},
-                                             "Hy-MT3-1.8B-Q4_K_M.gguf"))
-        else:
-            items.append(_hf_model_missing(
-                lc_cfg.get("mt_zh_en", "Helsinki-NLP/opus-mt-zh-en")))
-            items.append(_hf_model_missing(
-                lc_cfg.get("mt_en_zh", "Helsinki-NLP/opus-mt-en-zh")))
-    if (_caption_refine_on(lc_cfg)
-            and _caption_refine_engine(lc_cfg) == "sensevoice"):
-        if not _sensevoice_ready():
-            items.append(("SenseVoice Small", 230))
-    elif lc_cfg.get("refine", True) and _caption_language(lc_cfg) == "zh":
-        f = _deep_merge(DEFAULT_CONFIG["stt"], cfg.get("stt", {})).get("funasr", {})
-        items += [_funasr_model_missing(n) for n in (
-            f.get("model", "paraformer-zh"), f.get("vad_model", "fsmn-vad"),
-            f.get("punc_model", "ct-punc"))]
+        items.append(_gguf_model_missing(lc_cfg.get("hymt") or {},
+                                         "Hy-MT3-1.8B-Q4_K_M.gguf"))
+    if _caption_refine_on(lc_cfg) and not _sensevoice_ready():
+        items.append(("SenseVoice Small", 230))
     sid = lc_cfg.get("speaker_id") or {}
     if sid.get("enabled", True) and not _spk_onnx_path().exists():
         items.append(("cam++ 声纹", _SPK_ONNX_MB))
@@ -7317,7 +7161,7 @@ def _caption_sentence_cut(line: str, start_frac: float = _CAPTION_SOFT_CUT_SENTE
 
 class _SherpaCaptionASR:
     """Streaming caption ASR on sherpa-onnx, the model `asr_models` routes
-    the caption language to: streaming paraformer / zipformer (zh),
+    the caption language to: streaming paraformer (zh),
     Nemotron Speech EN (en), multilingual Nemotron 3.5 (other languages). Transducers and the paraformer share
     the OnlineRecognizer stream API, so one class drives all of them."""
 
@@ -7336,8 +7180,7 @@ class _SherpaCaptionASR:
     # True when that cap cut landed on a sentence end (logged as cap-sent).
     last_cut_sentence = False
 
-    def __init__(self, lc_cfg: dict, emit_partial, emit_final, hotword: str = "",
-                 phrases: "list[str] | None" = None):
+    def __init__(self, lc_cfg: dict, emit_partial, emit_final):
         self._emit_partial = emit_partial
         self._emit_final = emit_final
         try:
@@ -7362,11 +7205,6 @@ class _SherpaCaptionASR:
              + (f" (language={self._stream_lang})" if self._stream_lang else ""))
         ep = _caption_endpoint_rules(lc_cfg)
         self._rule3 = float(ep.get("rule3_min_utterance_length", 20.0))
-        terms = _hotword_term_list(hotword, phrases)
-        # Kept for `_caption_fix_case`: the 2023 zipformer emits English in
-        # ALL CAPS, and the configured spelling of a hotword must survive the
-        # downcase. Phrases included — a multi-word term needs it too.
-        self._hotwords = [t for t in terms if len(t) >= 2]
         if not list(model_dir.glob("joiner*.onnx")):
             # Streaming paraformer (encoder + decoder, no joiner): the Chinese
             # default.
@@ -7384,7 +7222,7 @@ class _SherpaCaptionASR:
                 f"{k.split('_min_')[0]}={v}" for k, v in sorted(ep.items())))
             self._init_session_state()
             return
-        # Transducer (Nemotron EN, zipformer): rule3 — the line-length cap —
+        # Transducer (Nemotron EN / 3.5): rule3 — the line-length cap —
         # becomes a SOFT cut done here (`accept`), not a recognizer reset.
         # A reset at 20 s lands mid-speech in a monologue: the words in the
         # model's look-ahead were dropped or came back on the next line, and
@@ -7519,7 +7357,7 @@ class _SherpaCaptionASR:
         while self._rec.is_ready(self._stream):
             self._rec.decode_stream(self._stream)
         self.decode_secs += time.perf_counter() - t0
-        full = _caption_fix_case(self._advance_hypothesis(), self._hotwords)
+        full = self._advance_hypothesis()
         text = full[self._soft_off:].strip()
         if self._rec.is_endpoint(self._stream):
             # A pause (rule1/rule2) — or the far backstop cap.
@@ -7579,57 +7417,13 @@ class _SherpaCaptionASR:
         return self._clean_hyp
 
     def flush(self):
-        full = _caption_fix_case(self._advance_hypothesis(), self._hotwords)
+        full = self._advance_hypothesis()
         text = full[self._soft_off:].strip()
         self.last_cut_forced = self.last_cut_sentence = False
         if text:
             self._emit_final(text, self._take_seg_audio())
         self._raw_hyp = self._clean_hyp = ""
         self._soft_off = 0
-
-
-class _MarianCaptionMT:
-    """Fast mode MT: opus-mt Marian models, one per direction, lazily loaded."""
-
-    def __init__(self, lc_cfg: dict):
-        self._ids = {
-            "zh-en": lc_cfg.get("mt_zh_en", "Helsinki-NLP/opus-mt-zh-en"),
-            "en-zh": lc_cfg.get("mt_en_zh", "Helsinki-NLP/opus-mt-en-zh"),
-        }
-        self._models: dict = {}
-        self._get("zh-en")  # load the primary direction eagerly → early failure
-
-    def _get(self, direction: str):
-        if direction not in self._models:
-            try:
-                from transformers import MarianMTModel, MarianTokenizer
-            except ImportError as e:
-                raise RuntimeError(
-                    "字幕翻译需要 transformers：python3 -m pip install transformers"
-                ) from e
-            with _QuietCapture("CAPTION"):
-                tok = MarianTokenizer.from_pretrained(self._ids[direction])
-                mdl = MarianMTModel.from_pretrained(self._ids[direction])
-                mdl.eval()
-            self._models[direction] = (tok, mdl)
-        return self._models[direction]
-
-    def translate(self, text: str) -> str:
-        import torch
-        direction = "en-zh" if _caption_is_english(text) else "zh-en"
-        tok, mdl = self._get(direction)
-        with torch.no_grad():
-            batch = tok([text], return_tensors="pt", truncation=True, max_length=512)
-            # No max_new_tokens: Marian's own generation_config caps length,
-            # and passing both triggers a warning print on every call.
-            # no_repeat_ngram_size + repetition_penalty are the fix for the
-            # degenerate loop greedy decoding falls into on garbage ASR input
-            # (one caption came back as 「雅 的 内容」×30 then "Ya"×100).
-            out = mdl.generate(
-                **batch, num_beams=1,
-                no_repeat_ngram_size=_MT_NO_REPEAT_NGRAM,
-                repetition_penalty=_MT_REPETITION_PENALTY)
-        return tok.decode(out[0], skip_special_tokens=True)
 
 
 def _hymt_strong_term(term: str) -> bool:
@@ -7771,39 +7565,47 @@ class _HYMTCaptionMT:
     force_to_zh = None
 
     def __init__(self, cfg: dict, lc_cfg: dict, hotword: str = "",
-                 phrases: "list[str] | None" = None):
+                 phrases: "list[str] | None" = None,
+                 refresh_model: bool = False):
         hcfg = lc_cfg.get("hymt") or {}
         try:
             from llama_cpp import Llama
         except ImportError as e:
-            raise RuntimeError(
+            raise _MTUnavailable(
                 "字幕翻译（hymt）需要 llama-cpp-python："
                 "python3 -m pip install llama-cpp-python"
             ) from e
         path = (hcfg.get("model_path") or "").strip()
-        model_path = (
-            Path(path).expanduser() if path
-            else _ensure_mt_gguf(
+        model_path = Path(path).expanduser() if path else None
+        if model_path is not None and not model_path.exists():
+            _log("WARN", f"hymt model_path {model_path} does not exist; "
+                         f"using the downloaded default model instead")
+            model_path = None
+        auto_managed = model_path is None
+        if auto_managed:
+            model_path = _ensure_mt_gguf(
                 hcfg.get("model_repo", "tencent/Hy-MT3-1.8B-GGUF"),
                 hcfg.get("model_file", "Hy-MT3-1.8B-Q4_K_M.gguf"),
-                label="hymt")
-        )
-        if not model_path.exists():
-            raise RuntimeError(f"HY-MT GGUF 模型不存在: {model_path}")
+                label="hymt", refresh=refresh_model)
         self._prompt_tpl = _resolve_prompt(cfg, "caption_mt_hymt")
         self._context_tpl = _resolve_prompt(cfg, "caption_mt_hymt_context")
         self._glossary_max = max(1, int(hcfg.get("glossary_max", 12)))
         # How many preceding caption sentences the engine hands `translate`.
         self.context_lines = max(0, int(hcfg.get("context_lines", 0)))
         threads = int(hcfg.get("threads", 0) or 0)
-        with _QuietCapture("CAPTION"):
-            self._llm = Llama(
-                model_path=str(model_path),
-                n_ctx=int(hcfg.get("n_ctx", 2048)),
-                n_threads=threads if threads > 0 else None,
-                n_gpu_layers=int(hcfg.get("n_gpu_layers", -1)),
-                verbose=False,
-            )
+        try:
+            with _QuietCapture("CAPTION"):
+                self._llm = Llama(
+                    model_path=str(model_path),
+                    n_ctx=int(hcfg.get("n_ctx", 2048)),
+                    n_threads=threads if threads > 0 else None,
+                    n_gpu_layers=int(hcfg.get("n_gpu_layers", -1)),
+                    verbose=False,
+                )
+        except Exception as e:
+            raise _MTModelLoadError(
+                f"{model_path.name} 加载失败: {type(e).__name__}: {e}",
+                auto_managed=auto_managed) from e
         # Held for every model call; `_close_caption_llm_backends` takes it
         # before freeing the model, so exit never closes it mid-decode.
         self._llm_lock = threading.Lock()
@@ -7841,9 +7643,14 @@ class _HYMTCaptionMT:
         return ("参考下面的翻译：\n"
                 + "\n".join(f"{w} 翻译成 {w}" for w in hits) + "\n\n")
 
-    def translate(self, text: str, context: "list[str] | None" = None) -> str:
-        to_zh = (self.force_to_zh if self.force_to_zh is not None
-                 else _caption_is_english(text))
+    def translate(self, text: str, context: "list[str] | None" = None,
+                  to_zh: "bool | None" = None) -> str:
+        # Explicit `to_zh` (the Translate view, which decides once per text)
+        # wins over `force_to_zh`: that attribute belongs to the caption
+        # engine sharing this backend and may change under a running view.
+        if to_zh is None:
+            to_zh = (self.force_to_zh if self.force_to_zh is not None
+                     else _caption_is_english(text))
         ctx = "\n".join(c for c in (context or []) if c)
         # One pass, so caption text that happens to contain "{text}" can't
         # expand a placeholder of its own — the context is ASR output too.
@@ -7891,18 +7698,74 @@ class _HYMTCaptionMT:
 _mt_backend_load_lock = threading.Lock()
 
 
-def _load_mt_backend(cfg: dict, lc: dict):
-    """The MT backend `live_captions.mt_provider` names, cached across callers.
+class _MTUnavailable(RuntimeError):
+    """The MT engine cannot run in this install (llama-cpp-python missing):
+    retrying will not help."""
+
+
+class _MTModelLoadError(RuntimeError):
+    """llama.cpp could not load the GGUF. `auto_managed`: the file is our
+    download (not a user-set `hymt.model_path`), so it may be replaced."""
+
+    def __init__(self, message: str, auto_managed: bool):
+        super().__init__(message)
+        self.auto_managed = auto_managed
+
+
+# Hy-MT load attempts per `_load_mt_backend` call, and the pause before each
+# retry. A model that fails to load twice is downloaded again for the last
+# attempt (`refresh_model`); a failed download simply tries the next source
+# and the next attempt.
+_MT_LOAD_ATTEMPTS = 3
+_MT_LOAD_BACKOFF_SECS = (2.0, 5.0)
+# After every attempt has failed: how long callers get the error back without
+# another round (each round may mean a 1.35 GB download). The caption worker
+# retries after this; the Translate view's button bypasses it (`force`).
+_MT_LOAD_RETRY_SECS = 60.0
+_mt_load_failure: dict = {"at": 0.0, "error": ""}
+
+
+def _load_mt_backend(cfg: dict, lc: dict, force: bool = False):
+    """The Hy-MT backend, cached across callers.
 
     Shared by LiveCaptionEngine and the Translate view so both use one loaded
-    model. hymt falls back to opus-mt when it cannot load.
+    model. Raises when it cannot be loaded — callers show the source text
+    only. opus-mt, the old fallback, went with torch / transformers in 1.0.3.
     """
     with _mt_backend_load_lock:
-        return _load_mt_backend_locked(cfg, lc)
+        return _load_mt_backend_locked(cfg, lc, force)
 
 
-def _load_mt_backend_locked(cfg: dict, lc: dict):
-    provider = (lc.get("mt_provider") or "default").strip().lower()
+def _load_hymt_with_retries(cfg: dict, lc: dict, hotword: str,
+                            phrases: "list[str]", sleep=time.sleep):
+    errors: "list[str]" = []
+    load_failures = 0
+    refresh = False
+    for attempt in range(1, _MT_LOAD_ATTEMPTS + 1):
+        try:
+            return _HYMTCaptionMT(cfg, lc, hotword=hotword, phrases=phrases,
+                                  refresh_model=refresh)
+        except _MTUnavailable:
+            raise
+        except _MTModelLoadError as e:
+            load_failures += 1
+            # Once may be the machine (memory, Metal); twice means the file.
+            refresh = e.auto_managed and load_failures >= 2
+            errors.append(str(e))
+        except Exception as e:                       # download failed, etc.
+            refresh = False
+            errors.append(f"{type(e).__name__}: {e}")
+        _log("WARN", f"hymt load attempt {attempt}/{_MT_LOAD_ATTEMPTS} failed: "
+                     f"{errors[-1]}"
+                     + (" — will download the model again" if refresh else ""))
+        if attempt < _MT_LOAD_ATTEMPTS:
+            sleep(_MT_LOAD_BACKOFF_SECS[min(attempt - 1,
+                                            len(_MT_LOAD_BACKOFF_SECS) - 1)])
+    raise RuntimeError(f"Hy-MT 翻译模型加载失败（已尝试 {_MT_LOAD_ATTEMPTS} 次）："
+                       f"{errors[-1]}")
+
+
+def _load_mt_backend_locked(cfg: dict, lc: dict, force: bool = False):
     # The glossary matches terms as literal substrings, so a phrase works
     # there as-is; join them back into the space-separated form the
     # backend expects, quoting nothing — `set_hotword` splits, so phrases
@@ -7910,27 +7773,20 @@ def _load_mt_backend_locked(cfg: dict, lc: dict):
     _stt = _deep_merge(DEFAULT_CONFIG["stt"], cfg.get("stt", {})).get("funasr", {})
     hotword = _stt.get("hotword", "")
     phrases = _stt.get("hotword_phrases") or []
-    if provider in _RETIRED_MT_PROVIDERS:
-        provider = "hymt"
-    if provider in ("hymt", "hy-mt"):
-        backend = _caption_backend_cache.get(("mt", "hymt"))
-        if backend is not None:
-            backend.set_hotword(hotword, phrases)
-            return backend
-        try:
-            backend = _HYMTCaptionMT(cfg, lc, hotword=hotword,
-                                     phrases=phrases)
-            _caption_backend_cache[("mt", "hymt")] = backend
-            return backend
-        except Exception as e:
-            _log("CAPTION",
-                 f"hymt MT unavailable, falling back to opus-mt: "
-                 f"{type(e).__name__}: {e}")
-    key = ("mt", "marian")
-    backend = _caption_backend_cache.get(key)
-    if backend is None:
-        backend = _MarianCaptionMT(lc)
-        _caption_backend_cache[key] = backend
+    backend = _caption_backend_cache.get(("mt", "hymt"))
+    if backend is not None:
+        backend.set_hotword(hotword, phrases)
+        return backend
+    since = time.time() - _mt_load_failure["at"]
+    if not force and since < _MT_LOAD_RETRY_SECS:
+        raise RuntimeError(_mt_load_failure["error"])
+    try:
+        backend = _load_hymt_with_retries(cfg, lc, hotword, phrases)
+    except Exception as e:
+        _mt_load_failure.update(at=time.time(), error=str(e))
+        raise
+    _mt_load_failure.update(at=0.0, error="")
+    _caption_backend_cache[("mt", "hymt")] = backend
     return backend
 
 
@@ -7983,11 +7839,35 @@ def _text_mt_units(line: str) -> "list[str]":
     return units
 
 
+def _text_mt_resolve_target(text: str, target: str) -> str:
+    """`auto` → one direction for the WHOLE text, from its dominant language.
+
+    Deciding per sentence (as captions do) split one pasted paragraph both
+    ways: an English-heavy header line in a Chinese note — 「【规则1】Felicitas
+    Ludwig (Google) – Re: S3NS evaluation… – 收到时间…，目前未读。」 — went to
+    Chinese while the Chinese body went to English, so the result mixed both
+    languages. The same sniff as captions, over the whole text: Chinese
+    unless English clearly dominates."""
+    if target != "auto":
+        return target
+    return "zh" if _caption_is_english(text) else "en"
+
+
 def _text_mt_needs_translation(unit: str, target: str) -> bool:
+    """Whether one unit needs the model for a resolved target (zh / en).
+
+    Asymmetric on purpose. Into English, any Chinese character means the
+    unit is not English yet — judging by the majority left 「收到时间…目前
+    未读」 untranslated inside an English-heavy line. Into Chinese, English
+    must dominate (`_caption_is_english`: ASCII letters ≥ 3 × CJK), since
+    Chinese prose routinely carries English terms and is already Chinese. A
+    sentence dense with terms (「核对 Spanner、Cloud Tasks 的 roadmap」) can
+    still pass that bar; the model then returns it in Chinese, terms kept —
+    one wasted call, not a wrong result."""
     if target == "zh":
         return _caption_is_english(unit)
     if target == "en":
-        return not _caption_is_english(unit)
+        return any("一" <= ch <= "鿿" for ch in unit)
     return True
 
 
@@ -7995,8 +7875,10 @@ def translate_text(text: str, target: str, translate_fn,
                    on_progress=None, cancelled=None) -> str:
     """Translate free text between Chinese and English, line by line.
 
-    `translate_fn(unit) -> str` is a caption MT backend's `translate`, which
-    picks the direction itself from the unit's language. Line breaks, blank
+    `translate_fn(unit, to_zh=bool) -> str` is a caption MT backend's
+    `translate`. The direction is decided once for the whole text
+    (`_text_mt_resolve_target`) and passed with every unit, so the backend
+    never re-decides it per sentence. Line breaks, blank
     lines and each line's leading indentation are kept, so lists and
     paragraphs come back in the same shape. `on_progress(done, total)` is
     called after every unit; `cancelled()` returning True stops early and
@@ -8004,6 +7886,8 @@ def translate_text(text: str, target: str, translate_fn,
     """
     if target not in _TEXT_MT_TARGETS:
         raise ValueError(f"unknown translation target: {target!r}")
+    target = _text_mt_resolve_target(text or "", target)
+    to_zh = target == "zh"
     lines = (text or "").splitlines()
     # (indent + marker, rest) per line; the marker is never translated.
     heads: "list[str]" = []
@@ -8033,7 +7917,7 @@ def translate_text(text: str, target: str, translate_fn,
             if not _text_mt_needs_translation(unit, target):
                 parts.append(unit)
                 continue
-            parts.append((translate_fn(unit) or "").strip() or unit)
+            parts.append((translate_fn(unit, to_zh=to_zh) or "").strip() or unit)
             done += 1
             if on_progress is not None:
                 on_progress(done, total)
@@ -8364,13 +8248,9 @@ class LiveCaptionEngine:
         self._mt_prev_units: "collections.deque" = collections.deque(maxlen=4)
         self.mt_unit_calls = 0
         self.mt_unit_hits = 0
-        # Fast mode re-decodes finalized segments with the offline FunASR
-        # stack in the background ("对过去的断句二次校验").
-        # English only with SenseVoice (see `_caption_refine_on`): the funasr
-        # engine is paraformer-zh, and in `language: "en"` the per-line
-        # English sniff was not enough to protect it — a short Nemotron line
-        # that sniffed as non-English ("Yeah" / "Uh-huh" class) came back
-        # from refine as 「需要。」.
+        # Finalized segments are re-decoded with SenseVoice in the background
+        # ("对过去的断句二次校验"), Chinese and English only (see
+        # `_caption_refine_on`).
         self._refine_enabled = _caption_refine_on(self._lc)
         # Tail of the previous line's audio, prepended to an English refine
         # (`_CAPTION_REFINE_EN_PREROLL_SECS`).
@@ -8381,8 +8261,8 @@ class LiveCaptionEngine:
         # Mid-session language switch requested from the GUI; picked up by the
         # ASR worker between decode steps (see `set_language`).
         self._lang_request: "str | None" = None
-        # A re-decode costs ~1.0–1.4 s per segment (measured on M2, offline
-        # paraformer-large + vad + punc). When speech comes in faster than
+        # A re-decode costs time per segment (~0.13 s with SenseVoice; the
+        # cap was sized when it was ~1.0–1.4 s with FunASR). When speech comes in faster than
         # that the queue grows without bound and refinements land minutes
         # after the line scrolled away — worse than not refining at all. Cap
         # the backlog and drop the excess: the streaming text stays on screen.
@@ -8682,12 +8562,12 @@ class LiveCaptionEngine:
              f"{_review_log_text(text)}")
         self._review_record(sid, text)
         self._queue_translation(sid, text)
-        # The refine pass re-decodes with paraformer-zh — a CHINESE model. On
-        # an English line it does not correct, it corrupts: a real session
-        # (2026-08-26 15:15) logged changed=True on 53 of 56 English segments,
-        # 1.7–2.5 s each, and the user saw the pass "do nothing useful". So
-        # English-dominant segments keep the bilingual streaming model's own
-        # text, which is the better source for them.
+        # In a zh session English-dominant segments skip the refine pass and
+        # keep the bilingual streaming model's own text. This gate dates from
+        # the paraformer-zh refine (FunASR, removed in 1.0.3), which corrupted
+        # 53 of 56 English segments of a real session (2026-08-26 15:15); the
+        # multilingual SenseVoice refine has not been measured on them, so the
+        # gate stays until it is.
         refine_lang = None
         if (self._refine_enabled and audio is not None
                 and getattr(audio, "size", 0) >= int(0.5 * _CAPTION_SAMPLE_RATE)):
@@ -8897,10 +8777,6 @@ class LiveCaptionEngine:
             _log("CAPTION", "engine stopped")
 
     # ── backend selection (overridable in tests) ──
-    def _stt_funasr_cfg(self) -> dict:
-        return _deep_merge(
-            DEFAULT_CONFIG["stt"], self.cfg.get("stt", {})).get("funasr", {})
-
     def _load_asr_backend(self):
         # Endpoint rules are baked into the recognizer at construction, so they
         # belong in the cache key — otherwise an A/B run in one process would
@@ -8916,9 +8792,7 @@ class LiveCaptionEngine:
             backend.reset_session(self._emit_partial, self._finalize_segment)
         else:
             backend = _SherpaCaptionASR(
-                self._lc, self._emit_partial, self._finalize_segment,
-                hotword=self._stt_funasr_cfg().get("hotword", ""),
-                phrases=self._stt_funasr_cfg().get("hotword_phrases") or [])
+                self._lc, self._emit_partial, self._finalize_segment)
             _caption_backend_cache[key] = backend
         return backend
 
@@ -9041,17 +8915,28 @@ class LiveCaptionEngine:
 
     def _mt_worker(self):
         backend = None
+        retry_at = 0.0
 
         def _ensure_backend():
-            nonlocal backend
-            if backend is None:
+            # Not loaded → try again once `_MT_LOAD_RETRY_SECS` has passed
+            # since the last failure (each try is up to `_MT_LOAD_ATTEMPTS`
+            # loads, maybe a fresh download). Meanwhile lines go untranslated
+            # rather than waiting: captions show the source text only.
+            nonlocal backend, retry_at
+            if backend is None and time.time() >= retry_at:
                 try:
                     backend = self._load_mt_backend()
                     self.mt_name = type(backend).__name__
+                    if retry_at:
+                        # Recovered after a failure: replace the panel's
+                        # 「翻译不可用」 line.
+                        self._emit(type="status", state="ready")
+                        _log("CAPTION", "caption mt loaded after an earlier failure")
                 except Exception as e:
+                    retry_at = time.time() + _MT_LOAD_RETRY_SECS
                     _log("ERR", f"caption mt load: {type(e).__name__}: {e}")
-                    self._emit(type="error", message=str(e))
-                    backend = False  # sentinel: don't retry every segment
+                    self._emit(type="error", message=(
+                        f"翻译不可用，只显示原文，{int(_MT_LOAD_RETRY_SECS)} 秒后自动重试（{e}）"))
             return backend
 
         # Preload so the first finalized line doesn't pay model-load latency —
@@ -9118,6 +9003,8 @@ class LiveCaptionEngine:
                 self._emit(type="translation", id=item, text="", skipped=True)
                 continue
             if not _ensure_backend():
+                self._mt_done[item] = text
+                self._emit(type="translation", id=item, text="", skipped=True)
                 continue
             wait = self._queue_wait("mt", item)
             self._mark_busy("mt", True)
@@ -9424,28 +9311,17 @@ class LiveCaptionEngine:
                 self._mark_busy("spk", False)
 
     def _load_refine_backend(self, lang: str = "zh"):
-        if lang == "en" or _caption_refine_engine(self._lc) == "sensevoice":
-            sv_lang = "en" if lang == "en" else "auto"
-            key = ("refine-sensevoice", sv_lang)
-            backend = _caption_backend_cache.get(key)
-            if backend is None:
-                backend = _SenseVoiceRefine(
-                    self._lc.get("sensevoice_threads", 2), language=sv_lang)
-                _caption_backend_cache[key] = backend
-            return backend
-        stt = self._stt_funasr_cfg()
-        key = (
-            stt.get("model", "paraformer-zh"),
-            stt.get("vad_model", "fsmn-vad"),
-            stt.get("punc_model", "ct-punc"),
-        )
-        if key not in _funasr_model_cache:
-            _funasr_model_cache[key] = _load_funasr_automodel(*key)
-        return _funasr_model_cache[key]
+        sv_lang = "en" if lang == "en" else "auto"
+        key = ("refine-sensevoice", sv_lang)
+        backend = _caption_backend_cache.get(key)
+        if backend is None:
+            backend = _SenseVoiceRefine(
+                self._lc.get("sensevoice_threads", 2), language=sv_lang)
+            _caption_backend_cache[key] = backend
+        return backend
 
     def _refine_worker(self):
-        """Fast-mode second pass: re-decode finalized segment audio with the
-        offline FunASR stack (same cached models as the batch pipeline) and
+        """Second pass: re-decode finalized segment audio with SenseVoice and
         replace the caption line + its translation when the text improves."""
         # Per language: a mid-session switch needs the other backend, and a
         # load failure only turns refinement off for that language.
@@ -9488,36 +9364,11 @@ class LiveCaptionEngine:
                         self._review_record(sid, text)
                         self._queue_translation(sid, text)
                     continue
-                if isinstance(model, _SenseVoiceRefine):
-                    t0 = time.time()
-                    text = _caption_tidy_zh(model.transcribe(audio))
-                    _log("CAPTION",
-                         f"refine seg={sid} engine=sensevoice "
-                         f"wait={wait} took={time.time() - t0:.2f}s "
-                         f"chars={len(before)}→{len(text)} "
-                         f"changed={bool(text) and text != before}")
-                    if text:
-                        self._emit(type="refined", id=sid, text=text)
-                        self._review_record(sid, text)
-                        self._queue_translation(sid, text)
-                    continue
-                _s = self._stt_funasr_cfg()
-                # Same model and same parameter as the offline transcribe
-                # path, so the same filter applies.
-                hw = _funasr_hotword(
-                    _s.get("hotword") or "",
-                    int(_s.get("hotword_common_cutoff", 1000))).strip()
-                kwargs = {"hotword": hw} if hw else {}
                 t0 = time.time()
-                with _QuietCapture("CAPTION"):
-                    res = model.generate(input=audio, batch_size_s=60, **kwargs)
-                text = (res[0].get("text") or "").strip() if res else ""
-                text = _caption_tidy_zh(text)
-                # One line per segment quantifies what the pass actually buys:
-                # `changed=False` runs are pure cost, so a session's ratio tells
-                # you whether refine is worth its ~1.2 s and RAM.
+                text = _caption_tidy_zh(model.transcribe(audio))
                 _log("CAPTION",
-                     f"refine seg={sid} wait={wait} took={time.time() - t0:.2f}s "
+                     f"refine seg={sid} engine=sensevoice "
+                     f"wait={wait} took={time.time() - t0:.2f}s "
                      f"chars={len(before)}→{len(text)} "
                      f"changed={bool(text) and text != before}")
                 if text:
@@ -9690,9 +9541,30 @@ def _sv_mlx_dir() -> Path:
     return CONFIG_DIR / "models" / "asr-models" / "SenseVoiceSmall"
 
 
+# Every file mlx_audio's SenseVoice loader reads. am.mvn and the BPE model are
+# loaded only "if present", so a dir missing them still loads — and decodes
+# worse without CMVN — which is why readiness checks all four.
+_SV_MLX_FILES = ("config.json", "model.safetensors", "am.mvn",
+                 "chn_jpn_yue_eng_ko_spectok.bpe.model")
+
+
+def _sv_mlx_sources(name: str) -> list[tuple[str, str]]:
+    """(label, url) for one model file, in the order to try. Hugging Face
+    first (honouring HF_ENDPOINT), then ModelScope's mirror of the same repo
+    — identical files (sha256 of the weights and BPE model match). Needed
+    because a user in China got LocalEntryNotFoundError from the Hub
+    (2026-12-16) and fell back to the slower CPU engine for good."""
+    hf = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
+    return [
+        ("Hugging Face", f"{hf}/{_SV_MLX_REPO}/resolve/main/{name}"),
+        ("ModelScope",
+         f"https://modelscope.cn/models/{_SV_MLX_REPO}/resolve/master/{name}"),
+    ]
+
+
 def _sv_mlx_ready() -> bool:
     d = _sv_mlx_dir()
-    return (d / "config.json").exists() and (d / "model.safetensors").exists()
+    return all((d / f).exists() for f in _SV_MLX_FILES)
 
 
 def _silero_vad_path() -> Path:
@@ -9715,16 +9587,41 @@ def _ensure_silero_vad() -> Path:
 
 
 def _ensure_sv_mlx() -> Path:
+    """Fetch the MLX SenseVoice model file by file, Hugging Face → ModelScope.
+
+    Goes through `_caption_download` (certifi CA bundle, progress events) like
+    the CPU engine's model, not huggingface_hub. A source that fails is
+    dropped for the remaining files, so an unreachable Hub costs one timeout,
+    not one per file."""
     d = _sv_mlx_dir()
     if _sv_mlx_ready():
         return d
-    from huggingface_hub import snapshot_download
-    _log("STT", f"downloading {_SV_MLX_REPO} -> {d}")
     d.mkdir(parents=True, exist_ok=True)
-    with _QuietCapture("STT"):
-        snapshot_download(repo_id=_SV_MLX_REPO, local_dir=str(d))
-    if not _sv_mlx_ready():
-        raise RuntimeError(f"{_SV_MLX_REPO} 下载不完整：{d}")
+    dead: set[str] = set()
+    for name in _SV_MLX_FILES:
+        target = d / name
+        if target.exists():
+            continue
+        tmp = d / (name + ".part")
+        errors = []
+        for label, url in _sv_mlx_sources(name):
+            if label in dead:
+                continue
+            _log("STT", f"downloading {_SV_MLX_REPO}/{name} from {label}")
+            try:
+                _caption_download(url, tmp)
+                os.replace(tmp, target)
+                break
+            except Exception as e:
+                dead.add(label)
+                errors.append(f"{label}: {type(e).__name__}: {e}")
+                _log("WARN", f"{_SV_MLX_REPO}/{name} from {label} failed: "
+                             f"{type(e).__name__}: {e}")
+            finally:
+                tmp.unlink(missing_ok=True)
+        else:
+            raise RuntimeError(f"{_SV_MLX_REPO}/{name} 下载失败（"
+                               + "；".join(errors or ["没有可用的下载源"]) + "）")
     return d
 
 
@@ -9747,6 +9644,8 @@ def _resolve_transcribe_provider(provider: "str | None", cfg: dict) -> str:
     Speaker labels no longer need FunASR: the SenseVoice path clusters cam++
     voice prints itself (`_diarize_lines`)."""
     p = (provider or "auto").strip().lower()
+    if p in _RETIRED_STT_PROVIDERS:
+        p = "auto"
     if p != "auto":
         return p
     return "sensevoice_mlx" if _mlx_available() else "sensevoice"
@@ -10036,7 +9935,7 @@ def _transcribe_sensevoice(audio_path: Path, engine: str, pcfg: dict,
 def _emit_diarized(items: "list[dict]", audio_path: Path, pcfg: dict,
                    chunk_secs: int, on_chunk_done, t0: float) -> str:
     """Cluster the meeting's voice prints, label each line, merge consecutive
-    lines of one speaker (as FunASR's `_spk_lines` does) and hand the polish
+    lines of one speaker and hand the polish
     step its chunks."""
     cap = _meeting_speaker_cap(audio_path, int(pcfg.get("diarize_max_speakers", 10)))
     try:
@@ -10104,204 +10003,13 @@ def transcribe(audio_path: Path, provider: str, cfg: dict, on_progress=None, on_
         sys.exit(1)
 
     print(f"[转写] 使用 {provider} 转写 {audio_path.name} ...")
-    if provider == "funasr":
-        return _transcribe_funasr(audio_path, pcfg, on_progress=on_progress, on_chunk_done=on_chunk_done)
-    elif provider == "openai":
+    if provider == "openai":
         return _transcribe_openai(audio_path, pcfg)
     elif provider == "gemini":
         return _transcribe_gemini(audio_path, pcfg)
     else:
         print(f"[错误] 不支持的转写 provider: {provider}")
         sys.exit(1)
-
-
-def _transcribe_funasr(audio_path: Path, pcfg: dict, on_progress=None, on_chunk_done=None) -> str:
-    import concurrent.futures, tempfile
-
-    asr_model   = pcfg.get("model", "paraformer-zh")
-    vad_model   = pcfg.get("vad_model", "fsmn-vad")
-    punc_model  = pcfg.get("punc_model", "ct-punc")
-    spk_model   = (pcfg.get("spk_model") or "").strip()
-    # Filtered, not the raw list: English terms are measurably inert for
-    # SeACo biasing and everyday CJK words measurably harmful. See
-    # `_funasr_hotword`. The LLM prompts still get the full list.
-    hotword     = _funasr_hotword(pcfg.get("hotword", ""),
-                                  int(pcfg.get("hotword_common_cutoff", 1000)))
-    missing = _dedupe_models(_funasr_model_missing(n) for n in
-                             (asr_model, vad_model, punc_model, spk_model))
-    if missing:
-        notice = _model_download_notice(missing, "transcribe")
-        _log("STT", f"models to download: {missing}")
-        print(notice, flush=True)
-    chunk_secs       = int(pcfg.get("chunk_secs", 300))
-    _workers_cfg     = int(pcfg.get("workers", 0))
-    max_workers      = _workers_cfg if _workers_cfg > 0 else max(6, (os.cpu_count() or 4) // 2)
-    _log(
-        "STT",
-        f"funasr concurrency: workers={max_workers} "
-        f"(source={'config' if _workers_cfg > 0 else 'auto'}, "
-        f"config_value={_workers_cfg}, cpu_count={os.cpu_count()}) "
-        f"chunk_secs={chunk_secs}",
-    )
-
-    with wave.open(str(audio_path), "rb") as wf:
-        total_frames = wf.getnframes()
-        framerate    = wf.getframerate()
-        n_channels   = wf.getnchannels()
-        sampwidth    = wf.getsampwidth()
-    total_secs = total_frames / framerate
-
-    def _load_model():
-        key = _funasr_cache_key(asr_model, vad_model, punc_model, spk_model)
-        if key not in _funasr_model_cache:
-            _funasr_model_cache[key] = _load_funasr_automodel(
-                asr_model, vad_model, punc_model, spk_model,
-            )
-        return _funasr_model_cache[key]
-
-    def _format(items, offset_s=0.0):
-        """Speaker-labelled lines when diarization is on, plain otherwise."""
-        if not spk_model:
-            return _items_to_lines(items, offset_s)
-        lines = _spk_lines(items, offset_s)
-        if lines:
-            return lines
-        _log("WARN", f"spk_model='{spk_model}' produced no sentence_info; "
-                     f"falling back to unlabelled lines")
-        return _items_to_lines(items, offset_s)
-
-    def _items_to_lines(items, offset_s=0.0):
-        """Turn FunASR's generate() output into [HH.Hs] prefixed lines. Defensive:
-        FunASR's timestamp shape varies across versions / punc-model paths
-        (list-of-pairs, numpy array, mixed punctuation tokens with no timestamp),
-        so any unexpected shape just drops the timestamp prefix instead of
-        crashing the whole transcription pipeline.
-        """
-        lines = []
-        if not items:
-            return lines
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            text = str(item.get("text") or "").strip()
-            if not text:
-                continue
-            start_s = None
-            ts = item.get("timestamp")
-            try:
-                if ts is not None and len(ts) > 0:
-                    first = ts[0]
-                    if first is not None and len(first) > 0:
-                        start_s = float(first[0]) / 1000.0 + offset_s
-            except (TypeError, ValueError, IndexError):
-                start_s = None
-            if start_s is not None:
-                lines.append(f"[{start_s:05.1f}s] {text}")
-            else:
-                lines.append(text)
-        return lines
-
-    # Diarization forces the serial path: cam++ clusters voices per generate()
-    # call, so chunk 2's 说话人1 is a different person from chunk 1's. Chunked
-    # labels would be worse than none — the notes LLM would merge two people
-    # into one. The cost is real (no 6-way parallelism), so it's logged and
-    # printed, and the whole feature stays opt-in via stt.funasr.spk_model.
-    diarize_serial = bool(spk_model) and chunk_secs > 0 and total_secs > chunk_secs
-    if diarize_serial:
-        _log("STT", f"diarization on (spk_model='{spk_model}'): forcing serial "
-                    f"single-pass over {total_secs / 60:.1f} min "
-                    f"(chunk_secs={chunk_secs} ignored) to keep speaker ids "
-                    f"consistent across the recording")
-        print(f"[转写] 已开启说话人区分（{spk_model}）：为保证说话人编号全程一致，"
-              f"本次不分块并发，{total_secs / 60:.1f} 分钟录音将单趟转写，耗时明显变长")
-
-    # ── 短录音 / 说话人区分：直接串行转写 ────────────────────────────────────
-    if chunk_secs <= 0 or total_secs <= chunk_secs or diarize_serial:
-        print(f"[转写] 加载 FunASR {asr_model}（首次运行会自动下载模型）...")
-        m = _load_model()
-        if on_progress:
-            on_progress(10)
-        print(f"[转写] 开始转写 {audio_path.name} ...")
-        kwargs: dict = dict(input=str(audio_path), batch_size_s=300)
-        if hotword:
-            kwargs["hotword"] = hotword
-        # Capture FunASR's tqdm bars and timing dicts into the log file only
-        # — the console stays clean and the user sees only our [转写]/[校对]/[纪要] lines.
-        with _QuietCapture("STT"):
-            results = m.generate(**kwargs)
-        if on_progress:
-            on_progress(38)
-        result_text = "\n".join(_format(results))
-        if on_chunk_done:
-            on_chunk_done(result_text, 0)
-        return result_text
-
-    # ── 长录音：分块并发转写 ──────────────────────────────────────────────────
-    n_chunks       = math.ceil(total_secs / chunk_secs)
-    actual_workers = min(max_workers, n_chunks)
-    chunk_label = f"{chunk_secs // 60} 分钟" if chunk_secs >= 60 else f"{chunk_secs} 秒"
-    print(
-        f"[转写] 录音时长 {total_secs / 60:.1f} 分钟，分 {n_chunks} 块并发转写"
-        f"（每块 {chunk_label}，并发 {actual_workers}）"
-        f"，加载 FunASR {asr_model}..."
-    )
-
-    m = _load_model()
-
-    def _run_chunk(args):
-        chunk_path_str, offset_s, idx = args
-        kwargs: dict = dict(input=chunk_path_str, batch_size_s=300)
-        if hotword:
-            kwargs["hotword"] = hotword
-        # Per-chunk failure is non-fatal — one bad chunk shouldn't sacrifice the
-        # other 10 chunks of a 50-minute recording. The error is logged and the
-        # chunk's lines come back as an empty list.
-        try:
-            with _QuietCapture("STT"):
-                items = m.generate(**kwargs)
-            return idx, _format(items, offset_s)
-        except Exception as e:
-            import traceback
-            _log("ERR", f"funasr chunk {idx + 1} failed: {type(e).__name__}: {e}")
-            _log("ERR", "traceback:\n" + traceback.format_exc())
-            print(f"[转写] 第 {idx + 1} 块失败: {e}", file=sys.stderr)
-            return idx, [f"[块{idx + 1}失败: {e}]"]
-
-    with tempfile.TemporaryDirectory(prefix="meetingscribe_") as tmpdir:
-        chunk_args = []
-        with wave.open(str(audio_path), "rb") as wf:
-            for i in range(n_chunks):
-                start_f = int(i * chunk_secs * framerate)
-                end_f   = min(int((i + 1) * chunk_secs * framerate), total_frames)
-                wf.setpos(start_f)
-                chunk_data = wf.readframes(end_f - start_f)
-                chunk_path = Path(tmpdir) / f"chunk_{i:04d}.wav"
-                with wave.open(str(chunk_path), "wb") as cw:
-                    cw.setnchannels(n_channels)
-                    cw.setsampwidth(sampwidth)
-                    cw.setframerate(framerate)
-                    cw.writeframes(chunk_data)
-                chunk_args.append((str(chunk_path), float(i * chunk_secs), i))
-
-        chunk_results = [None] * n_chunks
-        done_count = 0
-        with concurrent.futures.ThreadPoolExecutor(max_workers=actual_workers) as executor:
-            futures = {executor.submit(_run_chunk, args): args[2] for args in chunk_args}
-            for future in concurrent.futures.as_completed(futures):
-                idx, lines = future.result()
-                chunk_results[idx] = lines
-                done_count += 1
-                print(f"[转写] 第 {idx + 1}/{n_chunks} 块完成")
-                if on_progress:
-                    on_progress(5 + int(done_count / n_chunks * 33))
-                if on_chunk_done:
-                    on_chunk_done("\n".join(lines), idx)
-
-    all_lines: list[str] = []
-    for chunk_lines in chunk_results:
-        if chunk_lines:
-            all_lines.extend(chunk_lines)
-    return "\n".join(all_lines)
 
 
 def _transcribe_openai(audio_path: Path, pcfg: dict) -> str:
@@ -11117,32 +10825,25 @@ def _llm_gemini(prompt: str, pcfg: dict, label: str, timeout: int) -> str:
         raise _llm_http_failed("Gemini", e, timeout) from e
 
 
-def _polish_workers(cfg: dict, burst: bool) -> "tuple[int, str]":
+def _polish_workers(cfg: dict) -> "tuple[int, str]":
     """Polish concurrency, and where the number came from (for the log).
 
-    Two situations with opposite answers, both measured on the same 147-min
-    meeting:
-      * chunks trickle in DURING transcription (no speaker labels): 3 workers
-        keep up, and 3 → 6 bought 21 s for ~1 GB more memory, because the
-        tail is the last chunk's own call, not a queue;
-      * every chunk is ready AT ONCE — speaker labels on (numbers need the
-        whole meeting, so `_emit_diarized` hands all 26 chunks over at the
-        end) or re-polishing an existing raw transcript: then it IS a queue,
-        and 3 workers ran 26 chunks in ~9 rounds of 30–40 s = 254 s.
-    ``polish_burst_workers`` (default 10) applies only to the second case and
-    never lowers ``polish_max_workers``. Each extra worker is one more
-    `claude -p` process, ~150 MB since the calls are isolated (it was ~340 MB
-    as a full agent session). Measured 2026-12-15 on a 132-min meeting's 25
-    chunks: 6 workers 138.6 s, 10 workers 83.8 s, peak claude memory
-    0.86 → 1.49 GB, output alike."""
+    ONE number, ``polish_max_workers`` (default 8, 0 = auto), whether or not
+    speaker labels are on — the 校对并发数 setting must mean what it says.
+    Until 1.0.3 a second key, ``polish_burst_workers`` (10), silently took
+    over whenever every chunk was ready at once (speaker labels on, or
+    re-polishing a raw transcript), so the setting changed nothing for most
+    runs; that key is now ignored. Measurements behind the default: chunks
+    that are all ready at once form a queue — a 147-min meeting's 26 chunks
+    took 254 s at 3 workers, a 132-min meeting's 25 chunks 138.6 s at 6 and
+    83.8 s at 10 (peak claude memory 0.86 → 1.49 GB, output alike); each
+    worker is one more isolated `claude -p` process, ~150 MB. When chunks
+    trickle in during transcription the tail is the last chunk's own call,
+    so extra workers mostly sit idle there and cost nothing."""
     _w = cfg.get("polish_max_workers", DEFAULT_CONFIG["polish_max_workers"])
-    base = _w if _w > 0 else max(4, (os.cpu_count() or 8) // 2)
-    source = "config" if _w > 0 else "auto"
-    if burst:
-        b = cfg.get("polish_burst_workers", DEFAULT_CONFIG["polish_burst_workers"])
-        if isinstance(b, int) and b > base:
-            return b, "burst"
-    return base, source
+    if isinstance(_w, int) and _w > 0:
+        return _w, "config"
+    return max(4, (os.cpu_count() or 8) // 2), "auto"
 
 
 def polish_transcript(transcript: str, provider: str, cfg: dict,
@@ -11165,8 +10866,7 @@ def polish_transcript(transcript: str, provider: str, cfg: dict,
     total = len(chunks)
     if total == 0:
         return ""
-    # Every chunk is ready at once here: a burst.
-    max_workers, source = _polish_workers(cfg, burst=True)
+    max_workers, source = _polish_workers(cfg)
     effective = min(max_workers, total)
     _log(
         "POLISH",
@@ -11269,78 +10969,6 @@ start next last first second per via etc app apps item items case cases
 """.split())
 
 
-_JIEBA_FREQ_CACHE: "dict[str, int] | None" = None
-
-
-def _jieba_word_freq() -> "dict[str, int]":
-    """jieba's bundled frequency dictionary (349k entries), parsed once.
-
-    Lazy because parsing costs ~0.3 s and only the FunASR hotword filter needs
-    it. jieba ships as a FunASR dependency, but a missing or unreadable dict
-    must not break transcription — the caller then keeps all CJK terms, which
-    is still better than the previous behaviour.
-    """
-    global _JIEBA_FREQ_CACHE
-    if _JIEBA_FREQ_CACHE is not None:
-        return _JIEBA_FREQ_CACHE
-    freq: "dict[str, int]" = {}
-    try:
-        import jieba
-        path = Path(jieba.__file__).parent / "dict.txt"
-        with open(path, encoding="utf-8") as fh:
-            for line in fh:
-                parts = line.split()
-                if len(parts) >= 2:
-                    try:
-                        freq[parts[0]] = int(parts[1])
-                    except ValueError:
-                        continue
-    except Exception as e:
-        _log("STT", f"jieba freq dict unavailable ({type(e).__name__}: {e}); "
-                    f"keeping all CJK hotwords for FunASR")
-    _JIEBA_FREQ_CACHE = freq
-    return freq
-
-
-def _funasr_hotword(hotword: str, cutoff: int = 1000) -> str:
-    """The hotword subset worth handing to FunASR's SeACo biasing.
-
-    Measured on 11 slices (~440 s) of a real meeting, full 682-term list
-    against none: 9 slices byte-identical, ZERO terms newly recognised, and 2
-    slices where a CORRECT word was corrupted. Splitting the list explained
-    it — English-only scored a similarity of exactly 1.0000, i.e. no effect
-    whatsoever, while CJK-only turned 「前面」 into 「成本」.
-
-    English is therefore dropped outright. FunASR's `seg_tokenize` maps any
-    word missing from the model's 305k-entry English sub-word dictionary to
-    `<unk>` (95 of 471 terms here, including the most valuable ones —
-    CockroachDB, ClickHouse, BigQuery, ChatOps, N4D), and the 376 that do
-    encode changed nothing measurable. Dropping them is free.
-
-    CJK terms encode fine, character by character, so they are kept — except
-    everyday vocabulary, where biasing cannot help (the model already gets
-    those right) and can only steal an acoustically similar neighbour. jieba's
-    frequency dictionary is the signal: 成本 scores 4289 and was the observed
-    offender, while 容灾 / 压测 / 冷热存储 / colleague names are absent from it
-    entirely and are exactly what needs the help.
-
-    Deliberately NOT applied to any LLM prompt, which reads the full list as
-    plain text.
-    """
-    terms = [t for t in (hotword or "").split()
-             if any("\u4e00" <= c <= "\u9fff" for c in t)]
-    if cutoff <= 0:
-        return " ".join(terms)
-    freq = _jieba_word_freq()
-    kept, dropped = [], []
-    for t in terms:
-        (dropped if freq.get(t, 0) >= cutoff else kept).append(t)
-    if dropped:
-        _log("STT", f"funasr hotwords: dropped {len(dropped)} everyday words "
-                    f"(jieba freq >= {cutoff}): {' '.join(dropped)}")
-    return " ".join(kept)
-
-
 def _cfg_hotword(cfg: dict) -> str:
     """The hotword glossary as prompt text, phrases included.
 
@@ -11348,10 +10976,7 @@ def _cfg_hotword(cfg: dict) -> str:
     exist: space-joining would turn 「Cloud SQL」 into two unrelated entries
     for the reading model.
 
-    This is the PROMPT-facing form only (polish, caption review). FunASR's
-    `generate(hotword=…)` reads the raw space-separated string straight from
-    the config, since its own format is space-separated and cannot express a
-    phrase either.
+    This is the PROMPT-facing form only (polish, caption review).
     """
     funasr = (cfg.get("stt") or {}).get("funasr") or {}
     terms = _hotword_term_list(funasr.get("hotword") or "",
@@ -11544,10 +11169,13 @@ def _persist_hotwords(new_terms: "list[str]", cfg: dict,
     and leaving a stale copy behind in a version-controlled file is exactly
     the footgun this split exists to remove.
     """
+    # Re-read the file first: the user may have edited it (「编辑热词表」) since
+    # this process loaded it, and writing the in-memory list back would undo
+    # that edit. The file wins when it has terms; an inline config.jsonc
+    # value only fills in for an empty file (legacy migration).
+    _apply_hotword_file(cfg)
     store = _load_hotword_store()
     existing = ((cfg.get("stt") or {}).get("funasr") or {}).get("hotword", "") or ""
-    # The runtime cfg wins as the term list (it is what this process has been
-    # recognising with), but the bookkeeping only lives in the file.
     if existing.split():
         store["terms"] = existing.split()
 
@@ -11772,7 +11400,7 @@ def transcribe_and_polish(
     roster: str = "",
     on_raw_ready=None,
 ) -> tuple[str, str]:
-    """Overlap local transcription (FunASR / SenseVoice) and polish: submit each
+    """Overlap local transcription (SenseVoice) and polish: submit each
     completed chunk for polishing immediately. Cloud providers run sequentially.
     Returns (raw_transcript, polished_transcript).
 
@@ -11783,16 +11411,14 @@ def transcribe_and_polish(
     import concurrent.futures
 
     transcribe_provider = _resolve_transcribe_provider(transcribe_provider, cfg)
-    if transcribe_provider != "funasr" and transcribe_provider not in _LOCAL_STT:
+    if transcribe_provider not in _LOCAL_STT:
         raw = transcribe(audio_path, transcribe_provider, cfg, on_progress=on_progress)
         if on_raw_ready is not None:
             on_raw_ready(raw)
         polished = polish_transcript(raw, polish_provider, cfg, mode, roster)
         return raw, polished
 
-    # With speaker labels every chunk arrives at the END of transcription,
-    # all at once (see _polish_workers).
-    max_polish_workers, source = _polish_workers(cfg, burst=_diarize_on(cfg))
+    max_polish_workers, source = _polish_workers(cfg)
     _log(
         "POLISH",
         f"transcribe_and_polish concurrency: polish_workers={max_polish_workers} "
@@ -12164,7 +11790,54 @@ def _migrate_recordings_to_month_dirs(root: Path) -> "tuple[int, list[str]]":
             _log("ERR", f"month-dir migration failed {f.name}: {type(e).__name__}: {e}")
     if moved or problems:
         _log("REC", f"month-dir migration: moved={moved} problems={len(problems)}")
+    _recover_orphan_recordings(root)
     return moved, problems
+
+
+# A .part file written to this recently may belong to a recording still in
+# progress (in this or another MeetingScribe process): the spool writes at
+# least once a second, so a minute of silence on disk means nobody owns it.
+_ORPHAN_PART_MIN_AGE_SEC = 60.0
+_PART_NAME_RE = re.compile(r"^\.(\d{8}_\d{6}.*\.wav)\.part$")
+
+
+def _recover_orphan_recordings(root: Path) -> "list[Path]":
+    """Rename `.…wav.part` files a crashed session left behind into the
+    recording they are.
+
+    The recorder writes the WAV while recording (`MultiStreamRecorder.
+    _spool_tick`) and `wave` rewrites the header after every write, so the
+    file is playable up to the last second written before the crash — it is
+    the recording, minus its tail. Runs with the month-folder migration at
+    every startup. A name already taken gets `.recovered`; a file that does
+    not parse as a WAV is left alone and logged. Never raises."""
+    recovered: "list[Path]" = []
+    now = time.time()
+    for d in _recording_dirs(root):
+        try:
+            parts = [f for f in d.iterdir() if _PART_NAME_RE.match(f.name)]
+        except OSError:
+            continue
+        for f in parts:
+            try:
+                if now - f.stat().st_mtime < _ORPHAN_PART_MIN_AGE_SEC:
+                    continue
+                with wave.open(str(f), "rb") as wf:
+                    secs = wf.getnframes() / float(wf.getframerate() or 1)
+                name = _PART_NAME_RE.match(f.name).group(1)
+                dest = d / name
+                if dest.exists():
+                    dest = d / f"{name[:-4]}.recovered.wav"
+                if dest.exists():
+                    _log("REC", f"orphan {f.name}: {dest.name} exists, left as is")
+                    continue
+                os.replace(f, dest)
+                recovered.append(dest)
+                _log("REC", f"recovered interrupted recording {dest.name} "
+                            f"({secs / 60:.1f} min)")
+            except Exception as e:
+                _log("ERR", f"orphan {f.name}: {type(e).__name__}: {e}")
+    return recovered
 
 
 def _resolve_recording_path(p: Path) -> Path:
@@ -12178,6 +11851,24 @@ def _resolve_recording_path(p: Path) -> Path:
         if moved.exists():
             return moved
     return p
+
+
+_SPOOL_PART_SUFFIX = ".wav.part"
+
+
+def _spool_part_is_live(part: Path) -> bool:
+    """Whether a `.wav.part` belongs to a recording still in progress.
+
+    This process recording counts; so does a part written within
+    `_ORPHAN_PART_MIN_AGE_SEC` (a CLI `record` in another process). A part
+    untouched for longer with nothing recording is a crash leftover —
+    startup recovery renames those into a `.wav`."""
+    if _recording_active.is_set():
+        return True
+    try:
+        return time.time() - part.stat().st_mtime < _ORPHAN_PART_MIN_AGE_SEC
+    except OSError:
+        return False
 
 
 def _scan_meeting_artifacts(recordings_dir: Path) -> list[dict]:
@@ -12198,6 +11889,16 @@ def _scan_meeting_artifacts(recordings_dir: Path) -> list[dict]:
     paths = [p for d in _recording_dirs(recordings_dir) for p in d.iterdir()]
     for path in paths:
         if not path.is_file():
+            continue
+        # A recording in progress: its audio is spooled to `.<stem>.wav.part`
+        # and only becomes `<stem>.wav` at stop, while a linked calendar
+        # event's `.meta.json` is written at START. Without this the meeting
+        # was listed from the sidecar alone and badged 录音已删除.
+        if path.name.startswith(".") and path.name.endswith(_SPOOL_PART_SUFFIX):
+            stem = path.name[1:-len(_SPOOL_PART_SUFFIX)]
+            if _split_meeting_stem(stem)[0]:
+                stems.setdefault(stem, {})["part"] = path
+                homes.setdefault(stem, path.parent)
             continue
         if path.suffix.lower() == ".wav":
             stem = path.stem
@@ -12243,11 +11944,18 @@ def _scan_meeting_artifacts(recordings_dir: Path) -> list[dict]:
             md_path, md_mode = None, None
 
         goal_paths = files.pop("goals", {})
+        # Kept out of `mtime`: the spool file is rewritten every second, and
+        # a scan that changes on every look makes History rebuild its list
+        # (resetting the scroll position) for nothing.
+        part = files.pop("part", None)
         existing = [p for p in [*files.values(), *goal_paths.values()] if p.exists()]
         mtime = max((p.stat().st_mtime for p in existing), default=0)
+        audio_exists = wav.exists()
         out.append({
             "wav_path": wav,
-            "audio_exists": wav.exists(),
+            "audio_exists": audio_exists,
+            "recording": not audio_exists and part is not None
+                         and _spool_part_is_live(part),
             "stem": stem,
             "mtime": mtime,
             "has_md": md_path is not None or bool(goal_paths),
@@ -12379,7 +12087,10 @@ def _meeting_has_text(m: dict) -> bool:
 def _pipeline_can_run(m: dict) -> bool:
     """Whether a pipeline can run for a scanned meeting: it needs the audio,
     or — after 仅删除录音文件 — a transcript to start from (the worker then
-    skips transcription and runs polish / notes from the text)."""
+    skips transcription and runs polish / notes from the text). Never while
+    the meeting is still being recorded."""
+    if m.get("recording"):
+        return False
     if m.get("audio_exists", True):
         return True
     return bool(m.get("has_raw") or m.get("has_polish"))
@@ -13837,6 +13548,7 @@ def _cmd_record_body(args, cfg):
             sys.exit(1)
 
         recorder = MultiStreamRecorder(wanted, cfg["sample_rate"], role_labels=role_labels)
+        recorder.spool_path = audio_path      # written while recording
         recorder.on_warning = lambda code: print(f"[警告] 录音异常: {code}", file=sys.stderr)
         recorder.on_device_added = lambda dev: print(f"[REC] 热插拔加入: {dev}", file=sys.stderr)
 
@@ -14349,8 +14061,6 @@ def _cmd_captions_body(args, cfg):
     if getattr(args, "asr_model", None):
         lc["asr_models"] = dict(lc.get("asr_models") or {},
                                 **{_caption_language(lc): args.asr_model})
-    if getattr(args, "mt", None):
-        lc["mt_provider"] = args.mt
     if getattr(args, "translate_to", None):
         lc["translate_to"] = args.translate_to
 
@@ -14991,7 +14701,7 @@ def _cmd_ui_body(args, cfg):
             QMessageBox, QPlainTextEdit, QPushButton, QDialog,
             QGridLayout, QSizePolicy, QComboBox, QLineEdit, QSpinBox, QSlider,
             QProgressBar, QListWidget, QTextEdit, QTextBrowser, QScrollArea,
-            QStyledItemDelegate, QStyle, QLabel,
+            QStyledItemDelegate, QStyle, QLabel, QTabWidget,
         )
         from qfluentwidgets import (
             NavigationInterface, NavigationItemPosition,
@@ -15391,6 +15101,8 @@ def _cmd_ui_body(args, cfg):
         "transcribed": ("#e8f1ff", "#0a64d8"),
         "audio_only": ("#f0f0f2", "#6e6e73"),
         "audio_missing": ("#fdecea", "#c5372c"),
+        # macOS's own recording indicator is orange.
+        "recording": ("#fff1e0", "#c25e00"),
     }
     _ROW_ROLE = Qt.ItemDataRole.UserRole + 1
 
@@ -15844,6 +15556,18 @@ def _cmd_ui_body(args, cfg):
             "goal.menu.regen": "重新生成",
             "goal.menu.new": "新建目标…",
             "goal.menu.edit": "编辑目标",
+            "prompt.mode.meeting": "会议纪要",
+            "prompt.mode.interview": "面试报告",
+            "prompt.mode.sharing": "分享总结",
+            "prompt.dlg.title": "编辑 Prompt：{name}",
+            "prompt.dlg.hint": "每次生成中文、英文各一份，分别用下面两个 Prompt。{transcript} 会换成转写稿，必须保留；{hotwords}（术语表）、{roster}（参会人）、{meeting}（会议时间和日程信息）、{context}（日程关联的 Notion 背景）可按需保留。保存后下次生成即生效，已生成的结果不受影响。",
+            "prompt.dlg.tab_zh": "中文版",
+            "prompt.dlg.tab_en": "英文版",
+            "prompt.dlg.reset": "恢复默认",
+            "prompt.dlg.reset_confirm": "把两个 Prompt 都换回内置的默认内容？点保存后才会生效。",
+            "prompt.dlg.need_transcript": "「{tab}」里缺少 {{transcript}}：模型会看不到转写稿。",
+            "prompt.dlg.save_failed": "保存失败：{err}",
+            "prompt.info.saved": "Prompt 已保存",
             "goal.dlg.title_new": "新建自定义目标",
             "goal.dlg.title_edit": "编辑自定义目标",
             "goal.dlg.name": "目标名称",
@@ -15969,25 +15693,19 @@ def _cmd_ui_body(args, cfg):
             "cfg.set.opt.p.codex_personal": "Codex（个人账号）",
             "cfg.set.opt.p.none": "不改用，直接报错",
             "cfg.set.engine": "转写引擎",
-            "cfg.set.engine.desc": "录音结束后把语音转成文字用的模型。「自动」在 Apple 芯片上用 SenseVoice（GPU），其他电脑用 SenseVoice（CPU）。实测 58 分钟会议：SenseVoice GPU 版约 1 分钟、内存 2.3 GB，FunASR 约 4.5 分钟、5.3 GB；经大模型校对后 SenseVoice 更准。SenseVoice 不用热词。",
+            "cfg.set.engine.desc": "录音结束后把语音转成文字用的模型。「自动」在 Apple 芯片上用 SenseVoice（GPU），其他电脑用 SenseVoice（CPU）。实测 58 分钟会议：GPU 版约 1 分钟、内存 2.3 GB。SenseVoice 不用热词（热词只给大模型校对、纪要和字幕翻译用）。",
             "cfg.set.opt.stt.auto": "自动（推荐）",
             "cfg.set.opt.stt.sensevoice_mlx": "SenseVoice（GPU，仅 Apple 芯片）",
             "cfg.set.opt.stt.sensevoice": "SenseVoice（CPU）",
-            "cfg.set.opt.stt.funasr": "FunASR（支持热词，较慢）",
             "cfg.set.spk": "区分说话人",
             "cfg.set.spk.desc": "用 cam++ 声纹（约 28 MB）给转写稿每句标上 [说话人N]，校对时按日程参会人把编号换成真名，纪要能分清谁说了什么。每场多花约 1 分钟，校对要等转写全部完成才开始",
             "cfg.set.asr_en": "英语会议识别模型",
             "cfg.set.asr_en.desc": "Nemotron EN 是纯英文模型，Nemotron 3.5 是多语言模型；数字是分块大小，越小出字越早、越耗 CPU。实测英文 WER：EN 560ms 1.4%，3.5 的 320ms 2.3%，出字时间相差在 0.15 秒内。",
             "cfg.set.asr_zh": "中文会议识别模型",
-            "cfg.set.asr_zh.desc": "Paraformer 叠字少、英文术语认得出；Zipformer 2025 中文更准，但几乎认不出英文词。",
+            "cfg.set.asr_zh.desc": "Paraformer 叠字少、英文术语认得出；Nemotron 3.5 是多语言模型，也能识别中文。",
             "cfg.set.asr_other": "其他语言识别模型",
-            "cfg.set.asr_other.desc": "日语、韩语、法语、德语等约 30 种语言。只做识别和翻译，翻译需选 HY-MT 引擎。",
-            "cfg.set.mt": "翻译引擎",
-            "cfg.set.mt.desc": "只在字幕面板「翻译」不是「不翻译」时才会用到。",
-            "cfg.set.opt.mt.hymt": "Hy-MT3 1.8B（推荐，默认）",
-            "cfg.set.opt.mt.marian": "opus-mt",
-            "cfg.set.mt.about.hymt": "腾讯的专用翻译模型，中英互译忠实、完整，很少漏译或自行添加内容。约 1.35 GB，每句约 1 秒。加载失败时自动改用 opus-mt。",
-            "cfg.set.mt.about.marian": "最快、最小（约 0.6 GB），但较长的句子常常只翻译前半句。",
+            "cfg.set.asr_other.desc": "日语、韩语、法语、德语等约 30 种语言。只做识别和翻译。",
+            "cfg.set.opt.mt.hymt": "Hy-MT3 1.8B",
             "cfg.set.capnow": "当前字幕",
             "cfg.set.capnow.text": "识别：{lang}（{asr}）· 翻译：{mt}",
             "cfg.set.capnow.hint": "识别语言和翻译方向在录音页字幕面板的「识别」「翻译」里切换。",
@@ -16003,9 +15721,9 @@ def _cmd_ui_body(args, cfg):
             "cfg.set.review": "大模型复核字幕",
             "cfg.set.review.desc": "每新增两条字幕，把最近五条交给「校对文字稿」所选的大模型修正术语。这是字幕里唯一需要联网的环节，关闭后字幕完全在本地运行。",
             "cfg.set.hotwords": "自动积累热词",
-            "cfg.set.hotwords.desc": "每次生成纪要后，从内容里提取人名和术语加入热词表，提高下次识别准确率",
+            "cfg.set.hotwords.desc": "每次生成纪要后，从内容里提取人名和术语加入热词表。热词表不参与语音识别，而是交给大模型：校对和纪要按它纠正同音错字和术语拼写，字幕翻译和字幕复核按它统一术语写法",
             "cfg.set.btn.hotwords": "编辑热词表",
-            "cfg.set.hotwords_note": "热词表改完后重启 app 生效。",
+            "cfg.set.hotwords_note": "热词表改完保存后，下次转写、生成纪要或开始录音时生效，不用重启 app。",
             "cfg.set.sec.files": "文件位置",
             "cfg.set.files.desc": "配置：{config}\n热词：{hotword}\n自定义目标：{goals}\n录音：{recordings}",
             "cfg.set.btn.data_dir": "打开数据文件夹",
@@ -16136,6 +15854,7 @@ def _cmd_ui_body(args, cfg):
             "hist.badge.pending_summary": "待生成纪要",
             "hist.badge.audio_only": "仅录音",
             "hist.badge.audio_missing": "录音已删除",
+            "hist.badge.recording": "录音中",
             "hist.dur_prefix": "时长",
             "hist.untitled": "未命名录音",
             "hist.empty_sub": "点击左侧列表里的会议，查看纪要、文字稿和待办。",
@@ -16157,6 +15876,7 @@ def _cmd_ui_body(args, cfg):
             "hist.body.raw_only": "原始转写 (.raw.txt)",
             "hist.body.no_notes": "（无总结文件）",
             "hist.body.no_polish": "（无 .polish.txt 文件）",
+            "hist.body.recording": "正在录音。录音结束后，可以在这里转写并生成纪要。",
             "hist.body.raw_pending": "原始转写 (.raw.txt) — 等待后续校对 / 总结",
             "hist.body.pending_placeholder": "尚未生成任何转写 / 纪要文件。\n在「录音」页选择此 .wav 然后点「语音转文字」或「生成会议纪要 / 面试报告 / 分享总结」启动流水线。",
             "hist.body.none": "（尚未生成转写 / 纪要文件）",
@@ -16164,17 +15884,17 @@ def _cmd_ui_body(args, cfg):
             "hist.body.read_error": "（无法读取 {name}: {err}）",
             # ── ConfigInterface InfoBars + errors
             "cfg.info.applied_title": "并发已应用",
-            "cfg.info.applied_body": "已修改 LLM 校对 / FunASR 转写并发任务数 = {n}，已写回 config.jsonc",
+            "cfg.info.applied_body": "已修改 LLM 校对并发任务数 = {n}，已写回 config.jsonc",
             "cfg.info.save_failed_title": "保存失败",
             "cfg.info.saved_title": "配置已保存",
             "cfg.info.saved_body": "config.jsonc 已写回（注释和顺序按你写的样子保留）",
             "cfg.info.write_failed_title": "写入失败",
             "cfg.info.json_error_title": "JSON 语法错误，未保存",
             # ── Config view
-            "cfg.title.concurrency": "后台任务并发数",
-            "cfg.desc.concurrency": ("一次性同步两个并发：LLM 校对、FunASR 转写"
-                                     "并发任务数。0 = 自动（由 CPU 核数推导）；"
-                                     "> 0 时直接使用该值，不再二次计算。"),
+            "cfg.title.concurrency": "校对并发数",
+            "cfg.desc.concurrency": ("转写稿分段交给大模型校对时，同时进行的调用数（默认 8），"
+                                     "开不开「区分说话人」都按这个数。0 = 自动（按 CPU 核数推算）。"
+                                     "每多一路约多占 150 MB 内存。"),
             "cfg.label.workers": "并发任务数：",
             "cfg.btn.apply": "应用",
             "cfg.title.editor": "高级：直接编辑 config.jsonc",
@@ -16243,6 +15963,18 @@ def _cmd_ui_body(args, cfg):
             "goal.menu.regen": "Regenerate",
             "goal.menu.new": "New goal…",
             "goal.menu.edit": "Edit goal",
+            "prompt.mode.meeting": "Meeting notes",
+            "prompt.mode.interview": "Interview report",
+            "prompt.mode.sharing": "Sharing summary",
+            "prompt.dlg.title": "Edit prompt: {name}",
+            "prompt.dlg.hint": "Each run writes a Chinese and an English version, one prompt each. {transcript} is replaced by the transcript and must stay; {hotwords} (glossary), {roster} (attendees), {meeting} (time and calendar details) and {context} (Notion background linked from the event) are optional. Changes apply to the next run; existing results stay as they are.",
+            "prompt.dlg.tab_zh": "Chinese",
+            "prompt.dlg.tab_en": "English",
+            "prompt.dlg.reset": "Restore defaults",
+            "prompt.dlg.reset_confirm": "Replace both prompts with the built-in defaults? Nothing changes until you save.",
+            "prompt.dlg.need_transcript": "The {tab} prompt has no {{transcript}}: the model would never see the transcript.",
+            "prompt.dlg.save_failed": "Could not save: {err}",
+            "prompt.info.saved": "Prompt saved",
             "goal.dlg.title_new": "New custom goal",
             "goal.dlg.title_edit": "Edit custom goal",
             "goal.dlg.name": "Goal name",
@@ -16365,25 +16097,19 @@ def _cmd_ui_body(args, cfg):
             "cfg.set.opt.p.codex_personal": "Codex (personal account)",
             "cfg.set.opt.p.none": "None — report the error",
             "cfg.set.engine": "Transcription engine",
-            "cfg.set.engine.desc": "The model that turns the recording into text after it stops. Auto uses SenseVoice on the GPU on Apple silicon and SenseVoice on the CPU elsewhere. Measured on a 58-minute meeting: SenseVoice GPU about 1 minute and 2.3 GB of memory, FunASR about 4.5 minutes and 5.3 GB; after LLM polish SenseVoice is more accurate. SenseVoice ignores hotwords.",
+            "cfg.set.engine.desc": "The model that turns the recording into text after it stops. Auto uses SenseVoice on the GPU on Apple silicon and SenseVoice on the CPU elsewhere. Measured on a 58-minute meeting: the GPU version takes about 1 minute and 2.3 GB of memory. SenseVoice ignores hotwords (they only go to LLM polish, notes and caption translation).",
             "cfg.set.opt.stt.auto": "Auto (recommended)",
             "cfg.set.opt.stt.sensevoice_mlx": "SenseVoice (GPU, Apple silicon only)",
             "cfg.set.opt.stt.sensevoice": "SenseVoice (CPU)",
-            "cfg.set.opt.stt.funasr": "FunASR (hotwords, slower)",
             "cfg.set.spk": "Identify speakers",
             "cfg.set.spk.desc": "Tags every transcript line [Speaker N] with cam++ voice prints (~28 MB); polish swaps the numbers for names from the calendar attendees, so the notes know who said what. About 1 extra minute per meeting, and polish waits until transcription has finished",
             "cfg.set.asr_en": "Recognizer for English meetings",
             "cfg.set.asr_en.desc": "Nemotron EN is English-only, Nemotron 3.5 multilingual; the number is the chunk size — smaller shows words sooner and costs more CPU. Measured English WER: EN 560ms 1.4 %, 3.5 320ms 2.3 %, words within 0.15 s of each other.",
             "cfg.set.asr_zh": "Recognizer for Chinese meetings",
-            "cfg.set.asr_zh.desc": "Paraformer stutters little and keeps English terms; Zipformer 2025 is more accurate on Chinese but loses most English words.",
+            "cfg.set.asr_zh.desc": "Paraformer stutters little and keeps English terms; Nemotron 3.5 is multilingual and recognizes Chinese too.",
             "cfg.set.asr_other": "Recognizer for other languages",
-            "cfg.set.asr_other.desc": "Japanese, Korean, French, German and about 30 more. Recognition and translation only; translation needs the HY-MT engine.",
-            "cfg.set.mt": "Translation engine",
-            "cfg.set.mt.desc": "Only used when the caption panel's Translate is not Off.",
-            "cfg.set.opt.mt.hymt": "Hy-MT3 1.8B (recommended, default)",
-            "cfg.set.opt.mt.marian": "opus-mt",
-            "cfg.set.mt.about.hymt": "Tencent's dedicated translation model; faithful, complete zh↔en that rarely drops or invents content. ~1.35 GB, ~1 s per line. Falls back to opus-mt if it fails to load.",
-            "cfg.set.mt.about.marian": "Fastest and smallest (~0.6 GB), but often translates only the first half of a long line.",
+            "cfg.set.asr_other.desc": "Japanese, Korean, French, German and about 30 more. Recognition and translation only.",
+            "cfg.set.opt.mt.hymt": "Hy-MT3 1.8B",
             "cfg.set.capnow": "Current captions",
             "cfg.set.capnow.text": "Recognition: {lang} ({asr}) · Translation: {mt}",
             "cfg.set.capnow.hint": "Switch the recognition language and translation in the caption panel on the recording page.",
@@ -16399,9 +16125,9 @@ def _cmd_ui_body(args, cfg):
             "cfg.set.review": "LLM caption review",
             "cfg.set.review.desc": "Every two new lines, the last five go to the model chosen for Polish transcript to fix misheard terms. The only caption step that goes online; turn it off to keep captions fully local.",
             "cfg.set.hotwords": "Learn hotwords automatically",
-            "cfg.set.hotwords.desc": "After each set of notes, names and terms are added to the hotword list to improve recognition next time",
+            "cfg.set.hotwords.desc": "After each set of notes, names and terms are added to the hotword list. Speech recognition does not use it; the LLM steps do: polish and notes correct misheard words and term spellings against it, and caption translation and review keep terms spelled consistently",
             "cfg.set.btn.hotwords": "Edit hotword list",
-            "cfg.set.hotwords_note": "Hotword edits take effect after restarting the app.",
+            "cfg.set.hotwords_note": "Saved hotword edits apply from the next transcription, notes run or recording; no restart needed.",
             "cfg.set.sec.files": "File locations",
             "cfg.set.files.desc": "Settings: {config}\nHotwords: {hotword}\nCustom goals: {goals}\nRecordings: {recordings}",
             "cfg.set.btn.data_dir": "Open data folder",
@@ -16529,6 +16255,7 @@ def _cmd_ui_body(args, cfg):
             "hist.badge.pending_summary": "Awaiting summary",
             "hist.badge.audio_only": "Audio only",
             "hist.badge.audio_missing": "Audio deleted",
+            "hist.badge.recording": "Recording",
             "hist.dur_prefix": "Duration",
             "hist.untitled": "Untitled recording",
             "hist.empty_sub": "Pick a meeting on the left to see its notes, transcript and to-dos.",
@@ -16550,22 +16277,24 @@ def _cmd_ui_body(args, cfg):
             "hist.body.raw_only": "Raw transcript (.raw.txt)",
             "hist.body.no_notes": "(no summary file)",
             "hist.body.no_polish": "(no .polish.txt file)",
+            "hist.body.recording": "Recording in progress. Once it stops, transcribe it and generate notes here.",
             "hist.body.raw_pending": "Raw transcript (.raw.txt) — awaiting polish / notes",
             "hist.body.pending_placeholder": "No transcript / notes file yet.\nGo to Recording, pick this .wav, then click Transcribe / Generate notes / Generate interview report / Generate sharing summary.",
             "hist.body.none": "(no transcript / notes file yet)",
             "hist.body.default": "Content",
             "hist.body.read_error": "(failed to read {name}: {err})",
             "cfg.info.applied_title": "Concurrency applied",
-            "cfg.info.applied_body": "Updated LLM polish / FunASR workers = {n}, saved to config.jsonc.",
+            "cfg.info.applied_body": "Updated LLM polish workers = {n}, saved to config.jsonc.",
             "cfg.info.save_failed_title": "Save failed",
             "cfg.info.saved_title": "Config saved",
             "cfg.info.saved_body": "config.jsonc written (comments and ordering preserved).",
             "cfg.info.write_failed_title": "Write failed",
             "cfg.info.json_error_title": "JSON syntax error — not saved",
-            "cfg.title.concurrency": "Background task concurrency",
-            "cfg.desc.concurrency": ("Sets two concurrency limits at once: LLM polish and FunASR workers. "
-                                     "0 = auto (derived from CPU count); "
-                                     "> 0 uses the value as-is, no fallback computation."),
+            "cfg.title.concurrency": "Polish concurrency",
+            "cfg.desc.concurrency": ("How many LLM polish calls run at once while the transcript "
+                                     "is polished chunk by chunk (default 8), with or without speaker "
+                                     "labels. 0 = auto (from the CPU count). Each extra worker uses "
+                                     "about 150 MB more memory."),
             "cfg.label.workers": "Workers:",
             "cfg.btn.apply": "Apply",
             "cfg.title.editor": "Advanced: edit config.jsonc",
@@ -16809,6 +16538,92 @@ def _cmd_ui_body(args, cfg):
                             duration=3000, parent=parent)
         dlg.deleteLater()
 
+    class _NotesPromptDialog(QDialog):
+        """Edit the two prompts (notes_zh / notes_en) behind one built-in
+        output — 会议纪要 / 面试报告 / 分享总结 — next to the custom goals'
+        prompts. Saved into config.jsonc in place (`update_prompt_values`),
+        which keeps the file's comments; `self.saved` is True after a save."""
+
+        _KEYS = (("notes_zh", "prompt.dlg.tab_zh"), ("notes_en", "prompt.dlg.tab_en"))
+
+        def __init__(self, parent, mode: str):
+            super().__init__(parent)
+            self._mode = mode
+            self.saved = False
+            name = _t(f"prompt.mode.{mode}")
+            self.setWindowTitle(_t("prompt.dlg.title", name=name))
+            self.setMinimumSize(760, 640)
+            lay = QVBoxLayout(self)
+            lay.setContentsMargins(20, 18, 20, 18)
+            lay.setSpacing(8)
+            hint = CaptionLabel(_t("prompt.dlg.hint"), self)
+            hint.setWordWrap(True)
+            lay.addWidget(hint)
+            self.tabs = QTabWidget(self)
+            self._edits: "dict[str, QPlainTextEdit]" = {}
+            self._loaded: "dict[str, str]" = {}
+            for key, label in self._KEYS:
+                ed = QPlainTextEdit(self)
+                text = _resolve_prompt(cfg, key, mode=mode)
+                ed.setPlainText(text)
+                self._edits[key] = ed
+                self._loaded[key] = text
+                self.tabs.addTab(ed, _t(label))
+            lay.addWidget(self.tabs, 1)
+            self.status = CaptionLabel("", self)
+            self.status.setWordWrap(True)
+            lay.addWidget(self.status)
+            row = QHBoxLayout()
+            self.reset_btn = PushButton(_t("prompt.dlg.reset"), self)
+            row.addWidget(self.reset_btn)
+            row.addStretch(1)
+            self.cancel_btn = PushButton(_t("goal.dlg.cancel"), self)
+            self.save_btn = PrimaryPushButton(_t("goal.dlg.save"), self)
+            row.addWidget(self.cancel_btn)
+            row.addWidget(self.save_btn)
+            lay.addLayout(row)
+            self.reset_btn.clicked.connect(self._on_reset)
+            self.cancel_btn.clicked.connect(self.reject)
+            self.save_btn.clicked.connect(self._on_save)
+
+        def _on_reset(self):
+            if not _confirm_dialog(self, _t("prompt.dlg.reset"),
+                                   _t("prompt.dlg.reset_confirm")):
+                return
+            for key, _label in self._KEYS:
+                v = _PROMPT_DEFAULTS[self._mode][key]
+                self._edits[key].setPlainText("\n".join(v) if isinstance(v, list) else v)
+
+        def _on_save(self):
+            changed: "dict[tuple[str, ...], str]" = {}
+            for key, label in self._KEYS:
+                text = self._edits[key].toPlainText()
+                if "{transcript}" not in text:
+                    self.tabs.setCurrentWidget(self._edits[key])
+                    self.status.setText(_t("prompt.dlg.need_transcript", tab=_t(label)))
+                    return
+                if text != self._loaded[key]:
+                    changed[("prompts", self._mode, key)] = text
+            if changed:
+                try:
+                    update_prompt_values(cfg, changed)
+                except (ValueError, OSError) as e:
+                    _log("ERR", f"prompt save: {type(e).__name__}: {e}")
+                    self.status.setText(_t("prompt.dlg.save_failed", err=str(e)))
+                    return
+                self.saved = True
+            self.accept()
+
+    def _open_notes_prompt_dialog(parent, mode: str) -> None:
+        dlg = _NotesPromptDialog(parent, mode)
+        dlg.exec()
+        if dlg.saved:
+            InfoBar.success(title=_t("prompt.info.saved"),
+                            content=_t(f"prompt.mode.{mode}"),
+                            isClosable=True, position=InfoBarPosition.TOP,
+                            duration=3000, parent=parent)
+        dlg.deleteLater()
+
     def _popup_goal_menu(parent, anchor, audio: "Path | None", can_run: bool,
                          goal_paths: "dict[str, Path]", on_run) -> None:
         """The 「自定义目标 ▾」 menu, shared by the recording and history views.
@@ -16849,8 +16664,14 @@ def _cmd_ui_body(args, cfg):
         menu.addSeparator()
         a_new = menu.addAction(_t("goal.menu.new"))
         a_new.triggered.connect(_defer(lambda: _open_goal_dialog(parent)))
+        # Always present: the built-in outputs' prompts are editable too,
+        # first, then the custom goals.
+        edit = menu.addMenu(_t("goal.menu.edit"))
+        for mode in MODES:
+            a = edit.addAction(_t(f"prompt.mode.{mode}"))
+            a.triggered.connect(_defer(lambda m=mode: _open_notes_prompt_dialog(parent, m)))
         if goals:
-            edit = menu.addMenu(_t("goal.menu.edit"))
+            edit.addSeparator()
             for g in goals:
                 a = edit.addAction(g["name"])
                 a.triggered.connect(_defer(lambda g=g: _open_goal_dialog(parent, g)))
@@ -16945,6 +16766,8 @@ def _cmd_ui_body(args, cfg):
             # so the emit hops to the Qt thread on its own.
             global _llm_notify
             _llm_notify = self.log.emit
+            # Pick up hand edits to hotword.jsonc made while the app runs.
+            _apply_hotword_file(self.cfg)
             try:
                 _pipeline_check_cancelled()
                 audio_path = self.audio_path
@@ -17184,6 +17007,9 @@ def _cmd_ui_body(args, cfg):
                 self.warning.emit("没有可用的录音设备")
                 return False
             recorder = MultiStreamRecorder(wanted, cfg["sample_rate"], role_labels=role_labels)
+            # Written to disk while recording, so stop no longer waits for
+            # the whole session to be encoded (13 s after 134 minutes).
+            recorder.spool_path = audio_path
             recorder.on_warning = lambda code: self.warning.emit(code)
             engine = None
             if self.captions_enabled:
@@ -17229,6 +17055,8 @@ def _cmd_ui_body(args, cfg):
                 if _sess == self._caption_session:
                     self.caption_event.emit(ev)
 
+            # Pick up hand edits to hotword.jsonc made while the app runs.
+            _apply_hotword_file(cfg)
             return LiveCaptionEngine(cfg, _emit_caption)
 
         def set_captions_live(self, on: bool) -> None:
@@ -19740,7 +19568,9 @@ def _cmd_ui_body(args, cfg):
                 label = _format_timestamp_label(m["stem"])
                 date_part, _, title = label.partition(" · ")
                 dur = _audio_duration_secs(m["wav_path"])
-                if not m["audio_exists"]:
+                if m.get("recording"):
+                    tone = "recording"
+                elif not m["audio_exists"]:
                     tone = "audio_missing"
                 elif m["has_md"]:
                     tone = "done"
@@ -19772,7 +19602,9 @@ def _cmd_ui_body(args, cfg):
             self.detail_title.setText(name or _t("hist.untitled"))
             self.meta_date.setText(date_part)
             dur = _audio_duration_secs(m["wav_path"])
-            self.meta_dur.setText(_format_duration(dur))
+            # No .wav yet while recording: 未知时长 read as if something broke.
+            self.meta_dur.setText(_t("hist.badge.recording") if m.get("recording")
+                                  else _format_duration(dur))
             self.meta_participants.setText("")
 
             # Body content is tab-dependent:
@@ -19816,6 +19648,10 @@ def _cmd_ui_body(args, cfg):
             _apply_callout_styles(self.body_browser.document())
 
         def _render_body_for_mode(self, m: dict, mode: str):
+            if m.get("recording"):
+                self.body_browser.setPlainText(_t("hist.body.recording"))
+                self.body_title.setText(_t("hist.body.default"))
+                return
             meeting_p = m.get("meeting_md_path")
             interview_p = m.get("interview_md_path")
             sharing_p = m.get("sharing_md_path")
@@ -20074,6 +19910,12 @@ def _cmd_ui_body(args, cfg):
                 bool(data.get("audio_exists")) and _meeting_has_text(data))
             act_delete = QAction(_t("ctx.delete"), menu)
             act_reveal = QAction(_t("ctx.reveal"), menu)
+            if data.get("recording"):
+                # The audio is still being written under a temp name: a
+                # rename would split the meeting (the WAV is saved under the
+                # old stem at stop) and a delete would miss the audio.
+                for a in (act_rename, act_cal_rename, act_delete_audio, act_delete):
+                    a.setEnabled(False)
             menu.addAction(act_rename)
             menu.addAction(act_cal_rename)
             menu.addAction(act_delete_audio)
@@ -20349,8 +20191,7 @@ def _cmd_ui_body(args, cfg):
         """Two stacked cards:
 
           1. **Background-task concurrency** — single SpinBox + Apply button.
-             Bumps two keys at once (``polish_max_workers`` and
-             ``stt.funasr.workers``) and persists via ``save_config`` so
+             Sets ``polish_max_workers`` and persists via ``save_config`` so
              JSONC comments survive.
 
           2. **Raw editor for ``config.jsonc``** — the file's actual text
@@ -20675,12 +20516,7 @@ def _cmd_ui_body(args, cfg):
                     self._i18n(name, f"cfg.set.{lid}")
                     hint = _muted(CaptionLabel("", self))
                     hint.setWordWrap(True)
-                    if lid == "mt":
-                        # Painted by _settings_describe: it follows the
-                        # selected engine.
-                        self._mt_hint = hint
-                    else:
-                        self._i18n(hint, f"cfg.set.{lid}.desc")
+                    self._i18n(hint, f"cfg.set.{lid}.desc")
                     col.addWidget(name)
                     col.addWidget(hint)
                     row.addLayout(col, stretch=1)
@@ -20741,15 +20577,7 @@ def _cmd_ui_body(args, cfg):
             """Texts that depend on the current config, not just the language:
             the selected engine's trade-offs and the "current captions" line."""
             lc = _deep_merge(DEFAULT_CONFIG["live_captions"], cfg.get("live_captions") or {})
-            engine = (lc.get("mt_provider") or "default").strip().lower()
-            engine = {"default": "marian", "opus": "marian", "opus-mt": "marian",
-                      "hy-mt": "hymt"}.get(engine, engine)
-            about = _t(f"cfg.set.mt.about.{engine}")
-            if about.startswith("cfg.set."):
-                about = ""
-            if getattr(self, "_mt_hint", None) is not None:
-                sep = "" if _LANG["current"] == "zh" else " "   # no space between CJK sentences
-                self._mt_hint.setText(sep.join(x for x in (_t("cfg.set.mt.desc"), about) if x))
+            engine = "hymt"      # the only caption MT engine since 1.0.3
             if getattr(self, "_cap_now", None) is not None:
                 lang = _caption_language(lc)
                 if _caption_mt_active(lc):
@@ -20771,6 +20599,9 @@ def _cmd_ui_body(args, cfg):
             # Language / translation are changed from the caption panel on
             # another page, so repaint on every visit.
             self._settings_describe()
+            # Prompts can be edited from History's goal menu; show the file
+            # as it now is (skipped while the editor holds unsaved edits).
+            self._reload_editor()
             super().showEvent(ev)
 
         def _opt_label(self, lid: str, value: str) -> str:
@@ -21151,15 +20982,15 @@ def _cmd_ui_body(args, cfg):
             self._editor_loaded = self.editor.toPlainText()
 
         def _on_apply_concurrency(self):
-            """Apply the SpinBox value to the two concurrency keys and
-            persist via ``save_config`` (JSONC-aware in-place writer that
-            preserves comments). Editor edits are saved by the separate
+            """Apply the SpinBox value to ``polish_max_workers`` through
+            ``update_config_values``, which changes that one line of
+            config.jsonc in place — ``save_config(cfg)`` diffs the whole
+            defaults-merged config and drops the file's comments whenever it
+            lacks some default key. Editor edits are saved by the separate
             「保存配置文件」 button below the editor."""
             n = int(self.concurrency_spin.value())
-            cfg["polish_max_workers"] = n
-            cfg.setdefault("stt", {}).setdefault("funasr", {})["workers"] = n
             try:
-                save_config(cfg)
+                update_config_values(cfg, {("polish_max_workers",): n})
             except Exception as e:
                 _log("ERR", f"Qt apply concurrency: {type(e).__name__}: {e}")
                 InfoBar.error(
@@ -21228,11 +21059,6 @@ def _cmd_ui_body(args, cfg):
     #   * Windows / Linux keep their respective native chrome.
 
     # ── Translate view ────────────────────────────────────────────────────
-
-    # Display names for live_captions.mt_provider — the Translate view uses
-    # the same offline backend as the live captions.
-    _MT_PROVIDER_NAMES = {"hymt": "Hy-MT", "hy-mt": "Hy-MT",
-                          "marian": "opus-mt", "default": "opus-mt"}
 
     class _TrSourceEdit(QPlainTextEdit):
         """The Translate view's source pane. A pasted (⌘V) or dropped image —
@@ -21694,13 +21520,8 @@ def _cmd_ui_body(args, cfg):
             return cfg, lc
 
         def _refresh_engine_label(self):
-            try:
-                _, lc = self._mt_config()
-                provider = (lc.get("mt_provider") or "default").strip().lower()
-            except Exception:
-                provider = "default"
-            name = _MT_PROVIDER_NAMES.get(provider, provider)
-            self.engine_label.setText(_t("tr.engine", name=name))
+            # Hy-MT is the only engine since 1.0.3 (opus-mt was removed).
+            self.engine_label.setText(_t("tr.engine", name="Hy-MT"))
 
         def on_shown(self):
             self._refresh_engine_label()
@@ -21759,7 +21580,8 @@ def _cmd_ui_body(args, cfg):
             def work():
                 t0 = time.time()
                 try:
-                    backend = _load_mt_backend(cfg, lc)
+                    # A click is a deliberate retry: skip the failure cooldown.
+                    backend = _load_mt_backend(cfg, lc, force=True)
                     out = translate_text(
                         text, target, backend.translate,
                         on_progress=lambda d, n: self.tr_progress.emit(job, d, n),
@@ -22276,7 +22098,7 @@ def main():
                         version=f"MeetingScribe {__version__}")
     sub = parser.add_subparsers(dest="cmd", metavar="<命令>")
 
-    stt_help = "可选：auto（默认）/ sensevoice_mlx / sensevoice / funasr / openai / gemini，或 stt 配置中的任意 key"
+    stt_help = "可选：auto（默认）/ sensevoice_mlx / sensevoice / openai / gemini"
     llm_help = "可选：codex_proxy（默认）/ claude / openai / gemini，或 llm 配置中的任意 key"
 
     mode_help = "运行模式：meeting（会议纪要，默认）| interview（面试总结）| sharing（分享总结）"
@@ -22336,8 +22158,6 @@ def main():
     p_cap.add_argument("--translate-to", choices=_CAPTION_TRANSLATE_TARGETS,
                        dest="translate_to",
                        help="覆盖 live_captions.translate_to（zh / en / off）")
-    p_cap.add_argument("--mt", choices=("marian", "hymt"),
-                       help="覆盖 live_captions.mt_provider（翻译模型 A/B）")
 
     p_dev = sub.add_parser("devices", help="列出可用音频设备")
     p_dev.add_argument(

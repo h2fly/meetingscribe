@@ -129,20 +129,20 @@ class TestLoadConfig:
 
     def test_deep_merges_nested_stt_config(self, tmp_path, monkeypatch):
         (tmp_path / "cfg.jsonc").write_text(
-            '{"stt": {"funasr": {"model": "paraformer-en"}}}'
+            '{"stt": {"sensevoice": {"language": "zh"}}}'
         )
         monkeypatch.setattr(ms, "CONFIG_FILE", tmp_path / "cfg.jsonc")
         monkeypatch.setattr(ms, "CONFIG_DIR", tmp_path)
         cfg = ms.load_config()
-        assert cfg["stt"]["funasr"]["model"] == "paraformer-en"
-        assert cfg["stt"]["funasr"]["workers"] == 4  # default preserved
+        assert cfg["stt"]["sensevoice"]["language"] == "zh"
+        assert cfg["stt"]["sensevoice"]["mlx_cache_mb"] == 256  # default preserved
 
     def test_no_file_deepcopy_does_not_mutate_default(self, tmp_path, monkeypatch):
         monkeypatch.setattr(ms, "CONFIG_FILE", tmp_path / "missing.jsonc")
         monkeypatch.setattr(ms, "CONFIG_DIR", tmp_path)
         cfg = ms.load_config()
-        cfg["stt"]["funasr"]["model"] = "MUTATED"
-        assert ms.DEFAULT_CONFIG["stt"]["funasr"]["model"] == "paraformer-zh"
+        cfg["stt"]["sensevoice"]["language"] = "MUTATED"
+        assert ms.DEFAULT_CONFIG["stt"]["sensevoice"]["language"] == "auto"
 
     def test_jsonc_comments_stripped_before_parse(self, tmp_path, monkeypatch):
         (tmp_path / "cfg.jsonc").write_text('// comment\n{"mode": "interview"}')

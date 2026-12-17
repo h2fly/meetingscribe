@@ -35,7 +35,7 @@ if command -v ffmpeg &>/dev/null; then
   echo -e "${GREEN}✓${NC} ffmpeg 已安装"
 else
   echo ""
-  echo "安装 ffmpeg（FunASR 音频解码依赖）..."
+  echo "安装 ffmpeg（导入外部音频时转码用）..."
   brew install ffmpeg
   echo -e "${GREEN}✓${NC} ffmpeg 安装完成"
 fi
