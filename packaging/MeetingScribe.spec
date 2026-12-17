@@ -1,9 +1,15 @@
 # -*- mode: python ; coding: utf-8 -*-
 # PyInstaller spec for MeetingScribe.app — built by packaging/build_dmg.sh.
 #
-# Models are NOT bundled: FunASR / sherpa / HY-MT weights download on first
-# use into ~/.cache, exactly as when running the script, so the app stays
-# ~1-2 GB instead of growing by every model.
+# Models are NOT bundled: SenseVoice / sherpa / HY-MT weights download on
+# first use, exactly as when running the script, so the app stays ~1-2 GB
+# instead of growing by every model.
+#
+# FunASR (and with it modelscope, jieba, torchaudio, kaldiio) and the opus-mt
+# translator (torch, transformers, tokenizers) were removed in 1.0.3. They
+# are excluded below so a build env that still has them installed does not
+# drag them in through some optional import — torch alone was ~250 MB of
+# the app and most of the build time.
 import re
 from pathlib import Path
 
@@ -28,12 +34,11 @@ datas = [
 binaries = []
 hiddenimports = ["meetingscribe"]
 
-# Packages that import their own submodules by name at runtime (FunASR's
-# model registry, modelscope's lazy loader) or ship data files / dylibs that
-# static analysis cannot see.
-for pkg in ("funasr", "modelscope", "jieba", "qfluentwidgets",
+# Packages that import their own submodules by name at runtime or ship data
+# files / dylibs that static analysis cannot see.
+for pkg in ("qfluentwidgets",
             "sherpa_onnx", "llama_cpp", "sounddevice", "_sounddevice_data",
-            "kaldiio", "torchaudio", "mlx",
+            "mlx",
             # Translate view OCR (macOS Vision through pyobjc).
             "Vision"):
     try:
@@ -54,6 +59,9 @@ try:
     from PyInstaller.utils.hooks import collect_submodules, collect_data_files
 
     def _mlx_audio_wanted(name):
+        # stt.eval is the benchmark harness (tqdm / fsspec / pandas): not used.
+        if name.startswith("mlx_audio.stt.eval"):
+            return False
         if name.startswith("mlx_audio.stt.models."):
             return name.startswith("mlx_audio.stt.models.sensevoice")
         return name == "mlx_audio" or name.startswith(
@@ -66,11 +74,10 @@ try:
 except Exception as e:  # optional: not installed on Intel build machines
     print(f"[spec] skip mlx_audio: {e}")
 
-# transformers / modelscope / funasr verify dependency versions through
-# importlib.metadata at import time; without the dist-info they raise
+# Packages that look up their own (or a dependency's) version through
+# importlib.metadata at import time; without the dist-info that raises
 # PackageNotFoundError inside the app.
-for pkg in ("transformers", "modelscope", "funasr", "torch", "tokenizers",
-            "huggingface-hub", "safetensors", "tqdm", "regex", "requests",
+for pkg in ("huggingface-hub", "safetensors", "tqdm", "regex", "requests",
             "packaging", "filelock", "numpy", "pyyaml", "sentencepiece",
             "mlx", "mlx-metal", "mlx-audio"):
     try:
@@ -78,15 +85,67 @@ for pkg in ("transformers", "modelscope", "funasr", "torch", "tokenizers",
     except Exception as e:
         print(f"[spec] no metadata for {pkg}: {e}")
 
+# collect_all() lists every submodule as a hidden import, including the ones
+# excluded below on purpose; drop them here so the build log does not report
+# them as "Hidden import … not found" errors.
+_EXCLUDED_SUBPACKAGES = ("llama_cpp.server", "qfluentwidgets.multimedia")
+hiddenimports = [h for h in hiddenimports
+                 if not h.startswith(_EXCLUDED_SUBPACKAGES)]
+
 a = Analysis(
     [str(ROOT / "packaging" / "launcher.py")],
     pathex=[str(ROOT)],
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
-    excludes=["tkinter", "pytest", "IPython", "notebook", "jupyter"],
+    excludes=["tkinter", "pytest", "IPython", "notebook", "jupyter",
+              "funasr", "modelscope", "jieba", "torchaudio", "kaldiio",
+              "torch", "transformers", "tokenizers",
+              # Optional imports nothing here uses, ~190 MB together:
+              # diskcache (llama_cpp's cache) tries `import django` and
+              # catches the failure; scipy.cluster.hierarchy -> matplotlib ->
+              # pandas -> numba -> llvmlite is plotting/JIT never reached.
+              "django", "psycopg", "psycopg_binary", "matplotlib",
+              "mpl_toolkits", "pandas", "numba", "llvmlite",
+              # Never imported at runtime, ~75 MB together (checked by running
+              # transcription GPU + CPU, Hy-MT, captions zh/en, OCR and the GUI
+              # inside the built app and listing sys.modules / loaded images):
+              # llama_cpp.server (its OpenAI-style HTTP server) pulls fastapi /
+              # uvicorn / starlette / pydantic / openai; huggingface_hub's
+              # inference client, webhooks and tensorboard logger pull PIL /
+              # aiohttp / tensorboardX; hf_xet is its optional download
+              # backend (we download models ourselves); sherpa_onnx's keyword
+              # spotter pulls pypinyin / soundfile; requests' optional
+              # pyopenssl pulls cryptography; qfluentwidgets' acrylic label
+              # pulls PIL / colorthief.
+              "llama_cpp.server", "fastapi", "starlette", "uvicorn",
+              "sse_starlette", "starlette_context", "pydantic",
+              "pydantic_core", "pydantic_settings", "openai", "jiter",
+              "uvloop", "watchfiles", "httptools", "websockets", "typer",
+              "hf_xet", "PIL", "colorthief", "aiohttp", "tensorboardX",
+              "google", "pypinyin", "soundfile", "_soundfile_data",
+              "safetensors", "cryptography",
+              # Qt modules the GUI never loads (QtPdf alone is 7 MB, and
+              # QtMultimedia brings ~16 MB of FFmpeg).
+              "PyQt6.QtMultimedia", "PyQt6.QtMultimediaWidgets",
+              "PyQt6.QtNetwork", "PyQt6.QtPdf", "PyQt6.QtPdfWidgets",
+              "qfluentwidgets.multimedia"],
     noarchive=False,
 )
+
+# Binaries the excludes above cannot reach, because they come from Qt plugin
+# collection or collect_all rather than an import: the PDF image-format plugin
+# (links QtPdf), the multimedia / FFmpeg / TLS / network plugins, and
+# sherpa-onnx's C and C++ APIs (the Python binding links libonnxruntime only).
+_DROP_BINARIES = ("QtPdf", "libqpdf", "QtMultimedia", "plugins/multimedia",
+                  "Qt6/lib/libav", "Qt6/lib/libsw", "QtNetwork", "plugins/tls",
+                  "plugins/networkinformation", "libsherpa-onnx-c-api",
+                  "libsherpa-onnx-cxx-api")
+a.binaries = [b for b in a.binaries
+              if not any(p in b[0] for p in _DROP_BINARIES)]
+a.datas = [d for d in a.datas
+           if not any(p in d[0] for p in _DROP_BINARIES)]
+
 pyz = PYZ(a.pure)
 
 exe = EXE(

@@ -1,15 +1,9 @@
 sounddevice>=0.4.6
 numpy>=1.24.0
 
-# 语音转写（默认 provider）
-funasr>=1.1.0
-modelscope>=1.9.0
-# PyTorch：FunASR 依赖，需单独安装（平台相关，下方有说明）
-# pip install torch torchaudio   # CPU 版
-# 或访问 https://pytorch.org 选择 GPU 版本安装命令
-
-# 录音后转写默认引擎 SenseVoice 的 GPU 版（仅 Apple 芯片；没装时自动用 CPU 版，
-# 即 sherpa-onnx 的 SenseVoice int8）
+# 录音后转写：本地 SenseVoice。GPU 版（仅 Apple 芯片）用 mlx-audio；没装时自动用
+# CPU 版，即 sherpa-onnx 的 SenseVoice int8（sherpa-onnx 见下方实时字幕部分）。
+# FunASR 已在 1.0.3 移除，不再需要 funasr / modelscope。
 mlx>=0.32.4; sys_platform == "darwin" and platform_machine == "arm64"
 mlx-audio>=0.6.10; sys_platform == "darwin" and platform_machine == "arm64"
 
@@ -19,14 +13,15 @@ mlx-audio>=0.6.10; sys_platform == "darwin" and platform_machine == "arm64"
 PyQt6>=6.6.0
 PyQt6-Fluent-Widgets>=1.5.0
 
+# 模型下载用的 CA 证书（python.org 版 Python 默认没有配置证书）
+certifi
+
 # 实时双语字幕（GUI 录音页；模型首次使用时自动下载）
-# transformers：两种模式的本地翻译都需要（快速=opus-mt，准确=NLLB-600M）
-transformers>=4.40.0
-# sherpa-onnx：仅「快速模式」的流式识别需要（准确模式走 funasr，无需此包）
+# sherpa-onnx：实时字幕的流式识别、二次识别，以及 CPU 版 SenseVoice 转写
 sherpa-onnx>=2.0.4  # 1.13.x 的 nemotron 流式解码会截断/吞词（同段录音 WER 6.6% → 1.4%）
-# llama-cpp-python：字幕翻译 qwen 引擎（live_captions.mt_provider="qwen"，
-# 本地 Qwen 1.5B GGUF + 热词术语表，首次使用自动下载模型 ~1GB）。
-# 未安装时字幕翻译自动回退到 opus-mt / NLLB，不影响其他功能。
+# llama-cpp-python：字幕和翻译页的翻译引擎（腾讯 Hy-MT3 1.8B GGUF + 热词术语表，
+# 首次使用自动下载模型约 1.35 GB）。opus-mt（transformers + PyTorch）已在 1.0.3
+# 移除；没装时字幕只显示原文，不影响录音和识别。
 llama-cpp-python>=0.2.90
 
 # 翻译页贴图识字（⌘V 贴入截图）：调用 macOS 自带的 Vision 文字识别，本机运行、

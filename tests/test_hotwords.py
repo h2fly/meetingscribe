@@ -194,6 +194,29 @@ class TestPersistHotwords:
         assert ms._persist_hotwords(["kong", "GKE"], cfg) == []
         assert tmp_config.read_text(encoding="utf-8") == before
 
+    def test_hand_edit_made_while_running_is_not_overwritten(self, tmp_config):
+        """「编辑热词表」 opens hotword.jsonc while the app keeps running. The
+        next automatic update used to write the in-memory list back over the
+        file, silently undoing the user's deletion."""
+        ms._persist_hotwords(["GKE", "Junkterm"], {"stt": {"funasr": {"hotword": ""}}})
+        cfg = {"stt": {"funasr": {"hotword": "GKE Junkterm"}}}   # app's copy
+        ms._save_hotword_file("GKE")                              # user deletes one
+        ms._persist_hotwords(["BigQuery"], cfg)
+        assert ms._load_hotword_file() == "GKE BigQuery"
+        assert cfg["stt"]["funasr"]["hotword"] == "GKE BigQuery"
+
+    def test_apply_hotword_file_picks_up_edits(self, tmp_config):
+        cfg = {"stt": {"funasr": {"hotword": "Old", "hotword_phrases": ["Cloud SQL"]}}}
+        ms._save_hotword_file("New Terms")
+        ms._apply_hotword_file(cfg)
+        assert cfg["stt"]["funasr"]["hotword"] == "New Terms"
+        assert "hotword_phrases" not in cfg["stt"]["funasr"]
+
+    def test_apply_hotword_file_keeps_inline_list_when_file_empty(self, tmp_config):
+        cfg = {"stt": {"funasr": {"hotword": "Legacy"}}}
+        ms._apply_hotword_file(cfg)          # no file at all
+        assert cfg["stt"]["funasr"]["hotword"] == "Legacy"
+
     def test_cap_enforced_on_persist(self, tmp_config):
         cfg = {"stt": {"funasr": {"hotword": "w1 w2"}}}
         ms._persist_hotwords(["w3", "w4"], cfg, max_count=3)
@@ -350,10 +373,31 @@ class TestHYMTCaptionMT:
     def test_context_lines_default_off(self, fake_llama):
         assert _hymt(fake_llama).context_lines == 0
 
-    def test_missing_model_path_raises(self, fake_llama, tmp_path):
+    def test_missing_model_path_uses_downloaded_model(
+            self, fake_llama, tmp_path, monkeypatch):
+        """A hand-set model_path that is gone (file moved or deleted) must not
+        leave captions untranslated: the auto-managed model is used instead."""
+        calls = []
+        monkeypatch.setattr(ms, "_ensure_mt_gguf",
+                            lambda *a, **k: calls.append(k) or fake_llama)
         lc = {"hymt": {"model_path": str(tmp_path / "nope.gguf")}}
-        with pytest.raises(RuntimeError, match="不存在"):
-            ms._HYMTCaptionMT({}, lc)
+        mt = ms._HYMTCaptionMT({}, lc)
+        assert mt._llm.kwargs["model_path"] == str(fake_llama)
+        assert calls and calls[0]["refresh"] is False
+
+    def test_load_error_is_typed_and_says_whose_file(
+            self, fake_llama, monkeypatch):
+        class _Broken:
+            def __init__(self, **kw):
+                raise ValueError("Failed to load model from file")
+        sys.modules["llama_cpp"].Llama = _Broken
+        with pytest.raises(ms._MTModelLoadError) as user:
+            _hymt(fake_llama)                       # hymt.model_path set
+        assert user.value.auto_managed is False
+        monkeypatch.setattr(ms, "_ensure_mt_gguf", lambda *a, **k: fake_llama)
+        with pytest.raises(ms._MTModelLoadError) as ours:
+            ms._HYMTCaptionMT({}, {"hymt": {}})
+        assert ours.value.auto_managed is True
 
     def test_engine_selects_and_caches_hymt(self, fake_llama):
         cfg = {"live_captions": {"mt_provider": "hymt",
@@ -363,15 +407,24 @@ class TestHYMTCaptionMT:
         assert isinstance(b1, ms._HYMTCaptionMT)
         assert eng._load_mt_backend() is b1
 
-    def test_engine_falls_back_to_marian_when_unavailable(
+    def test_engine_without_llama_cpp_raises_without_retrying(
             self, monkeypatch, tmp_path):
+        """No opus-mt fallback any more (1.0.3): a missing llama-cpp-python is
+        reported, and retrying cannot fix it, so there is exactly one try."""
         monkeypatch.setitem(sys.modules, "llama_cpp", None)
-        sentinel = object()
-        monkeypatch.setattr(ms, "_MarianCaptionMT", lambda lc: sentinel)
+        tries = []
+        real = ms._HYMTCaptionMT
+
+        def counting(*a, **k):
+            tries.append(1)
+            return real(*a, **k)
+        monkeypatch.setattr(ms, "_HYMTCaptionMT", counting)
         cfg = {"live_captions": {"mt_provider": "hymt",
                                  "hymt": {"model_path": str(tmp_path / "x")}}}
         eng = ms.LiveCaptionEngine(cfg, lambda ev: None)
-        assert eng._load_mt_backend() is sentinel
+        with pytest.raises(RuntimeError, match="llama-cpp-python"):
+            eng._load_mt_backend()
+        assert len(tries) == 1
 
 
 class TestLoadMtBackendHymt:
@@ -394,25 +447,78 @@ class TestLoadMtBackendHymt:
         assert second is first
         assert second._hotwords == ["Kong", "GKE"]
 
-    def test_falls_back_to_opus_mt_on_hymt_failure(self, monkeypatch):
-        class _Boom:
-            def __init__(self, *a, **k):
-                raise RuntimeError("no llama")
+    def test_retries_then_succeeds(self, monkeypatch):
+        tries = []
+        ok = types.SimpleNamespace(set_hotword=lambda *a: None)
 
-        marian = object()
-        monkeypatch.setattr(ms, "_HYMTCaptionMT", _Boom)
-        monkeypatch.setattr(ms, "_MarianCaptionMT", lambda lc: marian)
-        eng = ms.LiveCaptionEngine({"live_captions": {"mt_provider": "hymt"}}, lambda ev: None)
-        assert eng._load_mt_backend() is marian
+        def flaky(*a, **k):
+            tries.append(k.get("refresh_model"))
+            if len(tries) < 3:
+                raise RuntimeError("Metal busy")
+            return ok
+        monkeypatch.setattr(ms, "_HYMTCaptionMT", flaky)
+        eng = ms.LiveCaptionEngine({"live_captions": {}}, lambda ev: None)
+        assert eng._load_mt_backend() is ok
+        assert tries == [False, False, False]   # not a file problem: no refresh
+        assert ms._caption_backend_cache[("mt", "hymt")] is ok
 
-    def test_default_provider_skips_hymt(self, monkeypatch):
-        marian = object()
-        monkeypatch.setattr(
-            ms, "_HYMTCaptionMT",
-            lambda *a, **k: pytest.fail("hymt must not load for default"))
-        monkeypatch.setattr(ms, "_MarianCaptionMT", lambda lc: marian)
-        eng = ms.LiveCaptionEngine({"live_captions": {"mt_provider": "default"}}, lambda ev: None)
-        assert eng._load_mt_backend() is marian
+    def test_second_load_failure_of_our_file_downloads_it_again(self, monkeypatch):
+        tries = []
+        ok = types.SimpleNamespace(set_hotword=lambda *a: None)
+
+        def broken_file(*a, **k):
+            tries.append(k.get("refresh_model"))
+            if not k.get("refresh_model"):
+                raise ms._MTModelLoadError("bad gguf", auto_managed=True)
+            return ok
+        monkeypatch.setattr(ms, "_HYMTCaptionMT", broken_file)
+        assert ms._load_mt_backend({}, {}) is ok
+        assert tries == [False, False, True]
+
+    def test_user_model_file_is_never_replaced(self, monkeypatch):
+        tries = []
+
+        def broken(*a, **k):
+            tries.append(k.get("refresh_model"))
+            raise ms._MTModelLoadError("bad gguf", auto_managed=False)
+        monkeypatch.setattr(ms, "_HYMTCaptionMT", broken)
+        with pytest.raises(RuntimeError, match="已尝试 3 次"):
+            ms._load_mt_backend({}, {})
+        assert tries == [False, False, False]
+
+    def test_failure_is_remembered_then_retried(self, monkeypatch):
+        """After a failed round callers get the error back for a minute
+        (each round may be a 1.35 GB download); the Translate view's button
+        forces a new round, and after the minute anyone may try again."""
+        tries = []
+
+        def boom(*a, **k):
+            tries.append(1)
+            raise RuntimeError("no network")
+        monkeypatch.setattr(ms, "_HYMTCaptionMT", boom)
+        with pytest.raises(RuntimeError):
+            ms._load_mt_backend({}, {})
+        assert len(tries) == 3
+        with pytest.raises(RuntimeError, match="no network"):
+            ms._load_mt_backend({}, {})
+        assert len(tries) == 3                       # cached failure
+        with pytest.raises(RuntimeError):
+            ms._load_mt_backend({}, {}, force=True)
+        assert len(tries) == 6
+        ms._mt_load_failure["at"] -= ms._MT_LOAD_RETRY_SECS + 1
+        with pytest.raises(RuntimeError):
+            ms._load_mt_backend({}, {})
+        assert len(tries) == 9
+
+    def test_retired_providers_load_hymt(self, fake_llama):
+        """marian / default / opus / opus-mt (removed with torch in 1.0.3)."""
+        for name in ("marian", "default", "opus", "opus-mt"):
+            ms._caption_backend_cache.clear()
+            eng = ms.LiveCaptionEngine(
+                {"live_captions": {"mt_provider": name,
+                                   "hymt": {"model_path": str(fake_llama)}}},
+                lambda ev: None)
+            assert isinstance(eng._load_mt_backend(), ms._HYMTCaptionMT)
 
 
 # ── backfill CLI (`hotwords` subcommand body) ────────────────────────────────
@@ -544,7 +650,7 @@ class TestCloseCaptionLlmBackends:
         assert backend._llm_lock.locked()      # stays held after close
 
     def test_backend_without_llm_is_skipped(self, monkeypatch):
-        monkeypatch.setitem(ms._caption_backend_cache, ("mt", "marian"), object())
+        monkeypatch.setitem(ms._caption_backend_cache, ("asr", "sherpa"), object())
         ms._close_caption_llm_backends()       # must not raise
 
     def test_second_close_does_not_wait_on_held_lock(self, monkeypatch):
@@ -559,10 +665,10 @@ class TestCloseCaptionLlmBackends:
 
         backend = types.SimpleNamespace(_llm=_LLM(), _llm_lock=threading.Lock())
         monkeypatch.setattr(ms, "_caption_backend_cache",
-                            {("mt", "hymt"): backend, ("mt", "marian"): object()})
+                            {("mt", "hymt"): backend, ("asr", "sherpa"): object()})
         assert ms._close_caption_llm_backends() == 1
         assert ("mt", "hymt") not in ms._caption_backend_cache
-        assert ("mt", "marian") in ms._caption_backend_cache
+        assert ("asr", "sherpa") in ms._caption_backend_cache
         t0 = _time.time()
         assert ms._close_caption_llm_backends() == 0
         assert _time.time() - t0 < 1.0

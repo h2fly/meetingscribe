@@ -1,6 +1,7 @@
 """Translate view: free-text zh ⇄ en on top of the caption MT backends."""
 import sys
 import threading
+import types
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import meetingscribe as ms  # noqa: E402
 
 
-def _fake(unit: str) -> str:
+def _fake(unit: str, to_zh=None) -> str:
     # Starts with a letter, like a real reply, so the joiner's spacing rules
     # see what they would in production.
     return f"T:{unit}"
@@ -21,9 +22,9 @@ class TestTranslateText:
         assert out == "T:Hello world. T:This is a test."
 
     def test_keeps_line_breaks_blank_lines_and_indent(self):
-        src = "第一段。\n\n  - 第二行。\nlast line"
+        src = "第一段。\n\n  - 第二行。\n最后一行"
         out = ms.translate_text(src, "auto", _fake)
-        assert out.split("\n") == ["T:第一段。", "", "  - T:第二行。", "T:last line"]
+        assert out.split("\n") == ["T:第一段。", "", "  - T:第二行。", "T:最后一行"]
 
     def test_target_zh_leaves_chinese_sentences_alone(self):
         out = ms.translate_text("Hello world. 我们明天开会。", "zh", _fake)
@@ -36,11 +37,11 @@ class TestTranslateText:
     def test_nothing_to_translate_returns_input(self):
         calls = []
         out = ms.translate_text("Already English.", "en",
-                                lambda u: calls.append(u) or u)
+                                lambda u, **_: calls.append(u) or u)
         assert out == "Already English." and calls == []
 
     def test_empty_reply_keeps_source(self):
-        assert ms.translate_text("你好。", "auto", lambda u: "  ") == "你好。"
+        assert ms.translate_text("你好。", "auto", lambda u, **_: "  ") == "你好。"
 
     def test_progress_counts_only_translated_units(self):
         seen = []
@@ -52,7 +53,7 @@ class TestTranslateText:
         calls = []
         stop = threading.Event()
 
-        def fn(u):
+        def fn(u, **_):
             calls.append(u)
             stop.set()
             return u
@@ -60,6 +61,39 @@ class TestTranslateText:
         ms.translate_text("One here. Two here. Three here.", "auto", fn,
                           cancelled=stop.is_set)
         assert len(calls) == 1
+
+    # The screenshot case: an English-heavy header in a mostly Chinese note.
+    MIXED = ("【规则1】Felicitas Ludwig (Google) – Re: S3NS evaluation: "
+             "follow-up on service coverage and roadmap – 收到时间 12-17 02:12"
+             "（北京时间），目前未读。\n"
+             "从预览看，她确认收到了你的问题清单，正在和产品团队核对 Spanner、"
+             "Cloud Tasks 等服务的 roadmap，还不是正式答复，暂时不需要你回复。")
+
+    def test_auto_picks_one_direction_for_the_whole_text(self):
+        dirs = []
+        ms.translate_text(self.MIXED, "auto",
+                          lambda u, to_zh=None: dirs.append(to_zh) or "x")
+        # Both lines go to English — the header line too, though English
+        # letters outnumber its Chinese characters.
+        assert dirs and set(dirs) == {False}
+
+    def test_into_english_translates_any_unit_with_chinese(self):
+        seen = []
+        ms.translate_text(self.MIXED, "en",
+                          lambda u, **_: seen.append(u) or "x")
+        assert any("Felicitas" in u for u in seen)
+
+    def test_auto_english_text_goes_to_chinese(self):
+        dirs = []
+        ms.translate_text("We sync on Spanner tomorrow. 预算 is pending.", "auto",
+                          lambda u, to_zh=None: dirs.append(to_zh) or "x")
+        assert set(dirs) == {True}
+
+    def test_into_chinese_leaves_chinese_with_english_terms(self):
+        calls = []
+        ms.translate_text("从预览看，她正在和产品团队核对 Spanner 的进度。", "zh",
+                          lambda u, **_: calls.append(u) or "x")
+        assert calls == []
 
     def test_unknown_target_rejected(self):
         with pytest.raises(ValueError):
@@ -82,8 +116,9 @@ class TestTextMtUnits:
 class TestSharedMtBackend:
     def test_engine_and_module_loader_share_the_cache(self, monkeypatch):
         sentinel = object()
-        monkeypatch.setitem(ms._caption_backend_cache, ("mt", "marian"), sentinel)
-        cfg = {"live_captions": {"mt_provider": "marian"}}
+        sentinel = types.SimpleNamespace(set_hotword=lambda *a: None)
+        monkeypatch.setitem(ms._caption_backend_cache, ("mt", "hymt"), sentinel)
+        cfg = {"live_captions": {"mt_provider": "hymt"}}
         lc = ms._deep_merge(ms.DEFAULT_CONFIG["live_captions"], cfg["live_captions"])
         assert ms._load_mt_backend(cfg, lc) is sentinel
         eng = ms.LiveCaptionEngine(cfg, lambda ev: None)
@@ -102,7 +137,7 @@ class TestListMarkers:
     ])
     def test_marker_kept_out_of_the_model(self, line, head):
         seen = []
-        out = ms.translate_text(line, "auto", lambda u: seen.append(u) or f"T:{u}")
+        out = ms.translate_text(line, "auto", lambda u, **_: seen.append(u) or f"T:{u}")
         assert out.startswith(head)
         assert all(not u.startswith(head.strip()) for u in seen)
 

@@ -212,9 +212,9 @@ def _body_zh(shots: dict, midi: bytes) -> str:
   <p>语音识别模型不在安装包里，第一次用到时自动下载，只下载一次。开始下载前 app 会提示要下载哪些、大概多大。</p>
   <table>
     <tr><th>什么时候</th><th>下载什么</th><th>大小</th></tr>
-    <tr><td>第一次「语音转文字」或生成纪要</td><td>中文语音识别、断句、标点模型</td><td>约 2 GB</td></tr>
+    <tr><td>第一次「语音转文字」或生成纪要</td><td>语音识别模型 SenseVoice（Apple 芯片用 GPU 版，其他电脑用 CPU 版约 0.2 GB）</td><td>约 0.9 GB</td></tr>
     <tr><td>第一次打开实时字幕（英文识别）</td><td>英文流式识别 + 翻译模型</td><td>约 1.7 GB</td></tr>
-    <tr><td>第一次打开实时字幕（中文识别）</td><td>中文流式识别（+ 上面的中文模型）</td><td>约 0.2 GB</td></tr>
+    <tr><td>第一次打开实时字幕（中文识别）</td><td>中文流式识别 + 二次识别模型（翻译模型同上）</td><td>约 0.5 GB</td></tr>
   </table>
   <p>下载期间请保持联网，进度可能会停留一段时间，属于正常现象。磁盘请预留 5 GB 以上的空间。</p>
 </section>
@@ -245,7 +245,7 @@ def _body_zh(shots: dict, midi: bytes) -> str:
     <dt>生成纪要失败</dt>
     <dd>到 <b>配置 → 运行环境</b> 点「测试连接」，按提示安装或重新登录 claude / codex。</dd>
     <dt>转写一直停在开头不动</dt>
-    <dd>第一次转写要先下载约 2 GB 的模型，网络慢时需要几分钟。之后就不会了。</dd>
+    <dd>第一次转写要先下载约 0.9 GB 的模型，网络慢时需要几分钟。之后就不会了。</dd>
     <dt>需要把问题反馈给别人</dt>
     <dd>日志在 <code>~/Documents/meetingscribe/logs/</code>，按日期一天一个文件，把出问题那天的日志发过去即可。</dd>
   </dl>
@@ -373,9 +373,9 @@ def _body_en(shots: dict, midi: bytes) -> str:
   The app tells you what it is about to download and roughly how big before it starts.</p>
   <table>
     <tr><th>When</th><th>What</th><th>Size</th></tr>
-    <tr><td>First “Transcribe” or notes</td><td>Chinese speech recognition, segmentation and punctuation models</td><td>~2 GB</td></tr>
+    <tr><td>First “Transcribe” or notes</td><td>SenseVoice speech recognition (GPU version on Apple silicon; ~0.2 GB CPU version elsewhere)</td><td>~0.9 GB</td></tr>
     <tr><td>First live captions (English)</td><td>English streaming recognition + translation model</td><td>~1.7 GB</td></tr>
-    <tr><td>First live captions (Chinese)</td><td>Chinese streaming recognition (+ the Chinese models above)</td><td>~0.2 GB</td></tr>
+    <tr><td>First live captions (Chinese)</td><td>Chinese streaming recognition + second-pass model (translation model as above)</td><td>~0.5 GB</td></tr>
   </table>
   <p>Stay online during the download; progress may sit still for a while, which is normal. Keep at least 5 GB of disk free.</p>
 </section>
@@ -413,7 +413,7 @@ def _body_en(shots: dict, midi: bytes) -> str:
     <dt>Generating notes fails</dt>
     <dd>Click “Test” in <b>Settings → Environment</b> and install or log in to claude / codex as it suggests.</dd>
     <dt>Transcription sits at the start</dt>
-    <dd>The first transcription downloads ~2 GB of models first, which takes a few minutes on a slow network.
+    <dd>The first transcription downloads ~0.9 GB of models first, which takes a few minutes on a slow network.
       It won’t happen again.</dd>
     <dt>I need to report a problem</dt>
     <dd>Logs are in <code>~/Documents/meetingscribe/logs/</code>, one file per day — send the file for the day it happened.</dd>

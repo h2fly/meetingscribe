@@ -68,9 +68,9 @@ def test_changes_only_the_given_leaves_and_keeps_comments(cfg_file):
 
 def test_updates_running_config(cfg_file):
     cfg = {"live_captions": {"mt_provider": "hymt"}}
-    ms.update_config_values(cfg, {("live_captions", "mt_provider"): "marian"})
-    assert cfg["live_captions"]["mt_provider"] == "marian"
-    assert _disk(cfg_file)["live_captions"]["mt_provider"] == "marian"
+    ms.update_config_values(cfg, {("live_captions", "translate_to"): "en"})
+    assert cfg["live_captions"]["translate_to"] == "en"
+    assert _disk(cfg_file)["live_captions"]["translate_to"] == "en"
 
 
 def test_unparseable_file_is_never_overwritten(cfg_file):
@@ -125,14 +125,14 @@ def test_asr_model_dropdown_patches_only_its_language(monkeypatch, tmp_path):
     monkeypatch.setattr(ms, "CONFIG_DIR", tmp_path)
     monkeypatch.setattr(ms, "HOTWORD_FILE", tmp_path / "hotword.jsonc")
     cfg = {"live_captions": {"asr_models": dict(ms._CAPTION_ASR_MODEL_DEFAULTS)}}
-    ms.update_config_values(cfg, {("live_captions", "asr_models", "zh"): "zipformer-2025"})
+    ms.update_config_values(cfg, {("live_captions", "asr_models", "zh"): "nemotron-3.5-560ms"})
     text = f.read_text(encoding="utf-8")
     assert "// 每种会议语言用哪个模型" in text and "// 中文" in text
     d = _disk(f)["live_captions"]
-    assert d["asr_models"] == {"en": "nemotron-en-560ms", "zh": "zipformer-2025",
+    assert d["asr_models"] == {"en": "nemotron-en-560ms", "zh": "nemotron-3.5-560ms",
                                "other": "nemotron-3.5-320ms"}
     assert d["language"] == "en"
-    assert cfg["live_captions"]["asr_models"]["zh"] == "zipformer-2025"
+    assert cfg["live_captions"]["asr_models"]["zh"] == "nemotron-3.5-560ms"
 
 
 def test_asr_dropdowns_offer_every_default_and_mark_it():
@@ -147,17 +147,21 @@ def test_asr_dropdowns_offer_every_default_and_mark_it():
         assert ms._caption_asr_option_label(default, slot, "en").endswith(" (default)")
 
 
-def test_mt_default_is_the_shipped_one_and_marked():
-    """The code default and the seed config.jsonc agree, and the settings
-    dropdown marks that engine as the default."""
+def test_hymt_is_the_only_mt_engine():
+    """opus-mt was removed in 1.0.3: the code default and the seed config.jsonc
+    both say hymt, and the settings form no longer offers an engine choice."""
     d = json.loads(ms._strip_jsonc_comments(
         (Path(ms.__file__).parent / "config.jsonc").read_text(encoding="utf-8")))
-    default = ms.DEFAULT_CONFIG["live_captions"]["mt_provider"]
-    assert d["live_captions"]["mt_provider"] == default == "hymt"
-    # The label tables live inside the GUI factory, so read them as text.
-    src = Path(ms.__file__).read_text(encoding="utf-8")
-    import re
-    labels = re.findall(r'"cfg\.set\.opt\.mt\.(\w+)": "([^"]*)"', src)
-    assert len(labels) == 4          # 2 engines x (zh, en)
-    assert sorted(k for k, v in labels if "默认" in v) == [default]
-    assert sorted(k for k, v in labels if "default" in v) == [default]
+    assert d["live_captions"]["mt_provider"] == "hymt"
+    assert ms.DEFAULT_CONFIG["live_captions"]["mt_provider"] == "hymt"
+    assert ("live_captions", "mt_provider") not in ms._SETTINGS_PATHS
+
+
+def test_retired_asr_models_read_as_paraformer(cfg_file):
+    cfg_file.write_text(json.dumps({"live_captions": {"asr_models": {
+        "zh": "zipformer-2025", "ja": "zipformer-2023",
+        "en": "nemotron-en-160ms"}}}), encoding="utf-8")
+    asr = ms.load_config()["live_captions"]["asr_models"]
+    assert asr["zh"] == "paraformer" and asr["ja"] == "paraformer"
+    assert asr["en"] == "nemotron-en-160ms"
+    assert not any(k.startswith("zipformer") for k in ms._CAPTION_ASR_MODELS)

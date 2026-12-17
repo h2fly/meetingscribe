@@ -7,8 +7,8 @@ BEFORE that module's heavy imports:
   with `[sys.executable, "-c", _PASSTHRU_CHILD, …]`; inside the bundle
   sys.executable is this app, which knows no `-c`. Without this the child
   would open a second GUI window instead of forwarding audio.
-* multiprocessing.freeze_support(), so a spawned helper (torch / FunASR use
-  multiprocessing) runs its task instead of relaunching the app.
+* multiprocessing.freeze_support(), so a spawned multiprocessing helper
+  runs its task instead of relaunching the app.
 * Finder starts an app with no arguments (and on older macOS a `-psn_…`
   process-serial argument): that means "open the GUI".
 """

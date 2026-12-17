@@ -55,8 +55,32 @@ def test_auto_stays_on_sensevoice_when_diarization_is_on(monkeypatch):
 
 def test_explicit_provider_is_kept(monkeypatch):
     monkeypatch.setattr(ms, "_mlx_available", lambda: True)
-    for p in ("funasr", "openai", "gemini", "sensevoice"):
+    for p in ("openai", "gemini", "sensevoice"):
         assert ms._resolve_transcribe_provider(p, {}) == p
+
+
+def test_retired_funasr_provider_becomes_auto(monkeypatch):
+    # FunASR was removed in 1.0.3; configs seeded by 1.0.0 carry it as their
+    # default, and `--transcribe-provider funasr` may still be in scripts.
+    monkeypatch.setattr(ms, "_mlx_available", lambda: True)
+    assert ms._resolve_transcribe_provider("funasr", {}) == "sensevoice_mlx"
+    assert ms._resolve_transcribe_provider("FunASR", {}) == "sensevoice_mlx"
+    monkeypatch.setattr(ms, "_mlx_available", lambda: False)
+    assert ms._resolve_transcribe_provider("funasr", {}) == "sensevoice"
+
+
+def test_load_config_migrates_funasr_provider(monkeypatch, tmp_path):
+    f = tmp_path / "config.jsonc"
+    f.write_text('{"transcribe_provider": "funasr"}', encoding="utf-8")
+    monkeypatch.setattr(ms, "CONFIG_FILE", f)
+    monkeypatch.setattr(ms, "HOTWORD_FILE", tmp_path / "hotword.jsonc")
+    assert ms.load_config()["transcribe_provider"] == "auto"
+
+
+def test_settings_form_no_longer_offers_funasr():
+    rows = dict(ms._SETTINGS_SPEC)["stt"]
+    engine = [r for r in rows if r[2] == "engine"][0]
+    assert "funasr" not in engine[3]
 
 
 def test_default_config_is_auto():
@@ -82,11 +106,109 @@ def test_nothing_announced_once_downloaded(monkeypatch):
     monkeypatch.setattr(ms, "_mlx_available", lambda: True)
     d = ms._sv_mlx_dir()
     d.mkdir(parents=True)
-    (d / "config.json").write_text("{}")
-    (d / "model.safetensors").write_bytes(b"x")
+    for name in ms._SV_MLX_FILES:
+        (d / name).write_bytes(b"x")
     ms._silero_vad_path().parent.mkdir(parents=True)
     ms._silero_vad_path().write_bytes(b"x")
     assert ms._models_missing_for_transcription({}) == []
+
+
+def test_mlx_model_without_cmvn_is_not_ready(monkeypatch):
+    # mlx_audio loads am.mvn / the BPE model only "if present": a dir with
+    # just config + weights would load and silently decode without CMVN.
+    d = ms._sv_mlx_dir()
+    d.mkdir(parents=True)
+    (d / "config.json").write_text("{}")
+    (d / "model.safetensors").write_bytes(b"x")
+    assert ms._sv_mlx_ready() is False
+
+
+# ── GPU model download: Hugging Face → ModelScope ─────────────────────────────
+
+def _fake_download(fail_hosts, calls):
+    def dl(url, dest):
+        calls.append(url)
+        if any(h in url for h in fail_hosts):
+            raise OSError(f"unreachable: {url}")
+        dest.write_bytes(b"data")
+    return dl
+
+
+def test_mlx_download_uses_hugging_face_when_reachable(monkeypatch):
+    calls = []
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+    monkeypatch.setattr(ms, "_caption_download", _fake_download((), calls))
+    d = ms._ensure_sv_mlx()
+    assert ms._sv_mlx_ready()
+    assert len(calls) == len(ms._SV_MLX_FILES)
+    assert all(u.startswith("https://huggingface.co/mlx-community/SenseVoiceSmall/resolve/main/")
+               for u in calls)
+    assert not list(d.glob("*.part"))
+
+
+def test_mlx_download_falls_back_to_modelscope(monkeypatch):
+    calls = []
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+    monkeypatch.setattr(ms, "_caption_download",
+                        _fake_download(("huggingface.co",), calls))
+    d = ms._ensure_sv_mlx()
+    assert ms._sv_mlx_ready()
+    # The Hub is tried ONCE, then dropped: an unreachable source must cost one
+    # timeout, not one per file.
+    assert sum("huggingface.co" in u for u in calls) == 1
+    ms_urls = [u for u in calls if "modelscope.cn" in u]
+    assert len(ms_urls) == len(ms._SV_MLX_FILES)
+    assert all(u.startswith("https://modelscope.cn/models/mlx-community/SenseVoiceSmall/resolve/master/")
+               for u in ms_urls)
+    assert not list(d.glob("*.part"))
+
+
+def test_mlx_download_honours_hf_endpoint(monkeypatch):
+    calls = []
+    monkeypatch.setenv("HF_ENDPOINT", "https://hf-mirror.example/")
+    monkeypatch.setattr(ms, "_caption_download", _fake_download((), calls))
+    ms._ensure_sv_mlx()
+    assert calls[0].startswith("https://hf-mirror.example/mlx-community/")
+
+
+def test_mlx_download_reports_every_source_when_all_fail(monkeypatch):
+    calls = []
+    monkeypatch.setattr(ms, "_caption_download",
+                        _fake_download(("huggingface", "modelscope.cn", "hf-mirror"), calls))
+    with pytest.raises(RuntimeError) as ei:
+        ms._ensure_sv_mlx()
+    msg = str(ei.value)
+    assert "Hugging Face" in msg and "ModelScope" in msg
+    assert not ms._sv_mlx_ready()
+    assert not list(ms._sv_mlx_dir().glob("*.part"))
+
+
+def test_mlx_download_keeps_files_already_on_disk(monkeypatch):
+    d = ms._sv_mlx_dir()
+    d.mkdir(parents=True)
+    (d / "model.safetensors").write_bytes(b"weights")
+    calls = []
+    monkeypatch.setattr(ms, "_caption_download", _fake_download((), calls))
+    ms._ensure_sv_mlx()
+    assert not any(u.endswith("/model.safetensors") for u in calls)
+    assert (d / "model.safetensors").read_bytes() == b"weights"
+
+
+def test_caption_download_rejects_truncated_stream(monkeypatch, tmp_path):
+    import io
+    import urllib.request
+
+    class _Resp(io.BytesIO):
+        headers = {"Content-Length": "10"}
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(urllib.request, "urlopen",
+                        lambda *a, **k: _Resp(b"12345"))
+    with pytest.raises(OSError, match="truncated"):
+        ms._caption_download("https://example.invalid/f", tmp_path / "f.part")
 
 
 # ── audio decoding ────────────────────────────────────────────────────────────
@@ -220,7 +342,7 @@ def test_transcribe_routes_local_engines(monkeypatch, tmp_path):
 
 def test_speaker_labels_keep_the_chosen_engine():
     cfg = {"stt": {"funasr": {"spk_model": "cam++"}}}
-    for p in ("sensevoice", "sensevoice_mlx", "funasr", "openai"):
+    for p in ("sensevoice", "sensevoice_mlx", "openai"):
         assert ms._resolve_transcribe_provider(p, cfg) == p
 
 

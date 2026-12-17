@@ -5,17 +5,13 @@
   // Polish chunk size in characters; longer transcripts are split into
   // chunks processed in parallel.
   "polish_chunk_size": 3000,
-  // Polish worker concurrency (chunks called against the LLM in
-  // parallel); 0 = auto (max(4, cpu_count/2)).
-  "polish_max_workers": 3,
-  // Polish concurrency when every chunk is ready at once: speaker labels on
-  // (stt.funasr.spk_model — chunks reach polish only after the whole meeting
-  // is transcribed), or re-polishing an existing .raw.txt. Measured on a
-  // 147-min meeting: 26 chunks at 3 workers = 9 rounds, 254 s; a 132-min
-  // meeting's 25 chunks: 6 workers 138.6 s, 10 workers 83.8 s. Each extra
-  // worker is one more `claude -p` process (~150 MB). Never lowers
-  // polish_max_workers.
-  "polish_burst_workers": 10,
+  // Polish worker concurrency (chunks called against the LLM in parallel),
+  // used with or without speaker labels; 0 = auto (max(4, cpu_count/2)).
+  // Measured on a 132-min meeting's 25 chunks: 6 workers 138.6 s,
+  // 10 workers 83.8 s. Each worker is one more `claude -p` process (~150 MB).
+  // (polish_burst_workers, which used to override this when every chunk was
+  // ready at once, is no longer read.)
+  "polish_max_workers": 8,
   // true = start the notes step from the RAW transcript the moment
   // transcription ends, concurrently with polish (147-min meeting: 267 s →
   // 128 s from end of STT to done). Off by default: polish is what maps
@@ -29,7 +25,8 @@
   "mode": "meeting",
 
   // ── Per-stage providers ─────────────────────────────────────────────────────
-  // Speech-to-text: auto (default) | sensevoice_mlx | sensevoice | funasr | openai | gemini
+  // Speech-to-text: auto (default) | sensevoice_mlx | sensevoice | openai | gemini
+  // (FunASR was removed in 1.0.3; an old "funasr" value is treated as auto.)
   // auto = local SenseVoice: on the GPU (MLX) on Apple silicon, on the CPU
   // elsewhere. Speaker labels (stt.funasr.spk_model) work on SenseVoice too:
   // cam++ voice prints per line, clustered over the whole meeting.
@@ -55,7 +52,7 @@
     // (punctuation, refine, review). The other languages Nemotron 3.5
     // recognizes — ja ko fr de es pt it ru ar hi th vi nl pl tr uk sv da nb
     // fi cs el he hu ro bg hr sk sl et lv lt — are recognized and translated
-    // only, and translated only when mt_provider is "hymt".
+    // only.
     "language": "zh",
     // Translation target: "zh" / "en" / "off". Set from the caption panel's
     // dropdown and remembered. Nothing is translated when it is "off" or the
@@ -72,18 +69,17 @@
     //   "nemotron-3.5-80ms" / "-160ms" / "-320ms" / "-560ms" / "-1120ms"
     //       multilingual Nemotron 3.5 ASR 0.6B (~650 MB, sherpa-onnx >= 2.0).
     //   "paraformer"            streaming Paraformer zh+en (~230 MB).
-    //   "zipformer-2025" / "zipformer-2025-xlarge"  Chinese-only; English
-    //                           words mostly vanish. "zipformer-2023": the old
-    //                           bilingual model, stutters on room audio.
+    // The zipformer-2023 / -2025 / -2025-xlarge models were removed in 1.0.3
+    // (measured below); a config still naming one is read as "paraformer".
     // The chunk (ms) is baked into each export: smaller = words a little
     // earlier and more CPU (160 ms costs ~2.5x of 560 ms). Measured:
     //   English, 2.5-min clip, WER through the full caption pipeline:
     //     nemotron-en-560ms 1.4 %; nemotron-3.5 560 / 320 / 160 ms
     //     2.6 / 2.3 / 2.8 %; words reached the screen within 0.15 s.
     //   Chinese, four built-in-mic recordings, CER test/meeting/book/mixed:
-    //     paraformer 17/27/19/32 %, zipformer-2025 21/39/13/34 %,
-    //     zipformer-2025-xlarge 6/44/13/30 % (~3x CPU),
-    //     zipformer-2023 31/88/96/69 %.
+    //     paraformer 17/27/19/32 %, zipformer-2025 21/39/13/34 % (English
+    //     terms mostly vanish), zipformer-2025-xlarge 6/44/13/30 % (~3x CPU),
+    //     zipformer-2023 31/88/96/69 % (stutters on room audio).
     // No streaming model gets hotword biasing (measured: it made recognition
     // worse); terms are fixed by refine, the MT glossary and the review pass.
     "asr_models": {
@@ -100,22 +96,16 @@
     // Empty = auto-download the model for "language" on first use into
     // ~/Documents/meetingscribe/models/. A path here overrides "language".
     "asr_model_dir": "",
-    "mt_zh_en": "Helsinki-NLP/opus-mt-zh-en",
-    "mt_en_zh": "Helsinki-NLP/opus-mt-en-zh",
     // Second pass: after a line finalizes, re-decode its audio with an
     // offline model in the background and replace the caption (fixes the
     // streaming model's typos; costs extra RAM/CPU). English lines are
-    // refined only with "sensevoice", and merged word by word rather than
-    // replaced: truncated words get completed ("disas" -> "disasters"),
+    // merged word by word rather than replaced: truncated words get completed ("disas" -> "disasters"),
     // names, acronyms and hotwords keep the streaming spelling. Measured on
     // a 60 s English clip at 8 chunk alignments: WER 6.0 % -> 2.2 %.
     "refine": true,
-    // Model for that second pass: "sensevoice" (default; sherpa-onnx
-    // SenseVoice-Small int8, ~230 MB, punctuates, no PyTorch — measured on a
-    // Chinese meeting: load 0.5 s, +0.45 GB RAM, 0.13 s a line) or "funasr"
-    // (paraformer-zh + ct-punc: load 36 s, +2.3 GB, 1.6 s a line, but it
-    // takes hotwords). Captions only; post-meeting transcription keeps FunASR.
-    "refine_engine": "sensevoice",
+    // The second pass uses sherpa-onnx SenseVoice-Small int8 (~230 MB,
+    // punctuates, no PyTorch — measured on a Chinese meeting: load 0.5 s,
+    // +0.45 GB RAM, 0.13 s a line).
     "sensevoice_threads": 2,
     // Max segments queued for that second pass (~1.0-1.4 s each). When
     // speech outruns the re-decoder the extra segments are skipped —
@@ -342,34 +332,29 @@
       // Queue cap; excess segments keep their channel-based label.
       "max_backlog": 3
     },
-    // Caption translation engine.
-    //   hymt    = Tencent Hy-MT3-1.8B, a dedicated translation model (GGUF
-    //             via llama.cpp, ~1.35 GB auto-download, block "hymt" below).
-    //             Recommended, especially for English meetings. Measured on
-    //             the same 5-minute English support call (Nemotron ASR):
-    //             opus-mt cut the translation off midway on long lines
-    //             (9 of 25 lost their second half) and produced
-    //             「齿轮」 for "gears"; HY-MT translated every line in full,
-    //             fluently, at 1.14 s/line vs 0.94 s (max ~2.5 s).
-    //             Falls back to marian if llama-cpp-python / the model is
-    //             missing.
-    //   marian  = opus-mt Marian (fastest: 120-150 ms/line, but the weakest).
-    //   default = same as marian.
-    // qwen / nllb were removed in 2026-12 (Hy-MT3 beat both on real
-    // meetings); a config still naming one is read as hymt.
+    // Caption translation engine. The only one is hymt = Tencent
+    // Hy-MT3-1.8B, a dedicated translation model (GGUF via llama.cpp,
+    // ~1.35 GB auto-download, block "hymt" below). A failed load is retried
+    // (3 tries); a missing or damaged model file is downloaded again, from
+    // Hugging Face or else the ModelScope mirror. If it still fails, captions
+    // show the source text only and the load is retried a minute later.
+    // Removed engines, read as hymt when a config still names one:
+    // qwen / nllb (2026-12, Hy-MT3 beat both on real meetings) and
+    // marian = opus-mt (1.0.3: it cut long lines in half — 9 of 25 on a
+    // 5-minute English call — and was the last user of torch +
+    // transformers, ~250 MB of the app).
     "mt_provider": "hymt",
     // Translate a line sentence by sentence (split on . ? ! 。 ？ ！) and cache
     // each finished sentence: while a line is still being spoken only its
     // unfinished tail is re-translated, and the final reuses what the
-    // partials already translated. Also keeps every model call short —
-    // opus-mt silently truncates long lines.
+    // partials already translated. Also keeps every model call short.
     // Measured gain is small: on a conversational English call Nemotron
     // emits little sentence punctuation (run-on speech), so most lines are a
     // single unit — 6 cache hits in 5 minutes, P90 final->translation
     // 3.0 s -> 2.6 s, median unchanged. Harmless, and it pays off on
     // well-punctuated speech.
     "mt_sentence_split": true,
-    // Only consulted when mt_provider = "hymt": Tencent Hy-MT3-1.8B, a
+    // The translation engine: Tencent Hy-MT3-1.8B, a
     // dedicated translation model (GGUF via llama.cpp, ~1.35 GB auto-download).
     // Measured 2026-12 on an M2 with 50 real lines from two meetings: clear
     // errors (dropped, invented or reversed meaning) fell from ~21 with
@@ -399,12 +384,14 @@
     }
   },
 
-  // ── Hotword auto-maintenance (Schemes A+B; writes back to
-  //    stt.funasr.hotword in THIS file — no extra state files) ────────────────
+  // ── Hotword auto-maintenance (Schemes A+B; the list itself lives in the
+  //    gitignored hotword.jsonc next to this file) ─────────────────────────────
+  // Speech recognition does not use hotwords. The list is a glossary for the
+  // LLM steps (polish, notes, caption review) and the caption MT.
   "hotwords": {
     // Extract hotwords automatically after each notes/summary generation
-    // and merge them into stt.funasr.hotword (available from the NEXT
-    // recording; live-caption fast mode needs an app restart).
+    // and merge them into hotword.jsonc. Edits to that file (also by hand)
+    // apply from the next transcription, notes run or recording.
     "auto_update": true,
     // Scheme A: rule-based mining (English acronyms / CamelCase /
     // digit-bearing terms) — no LLM cost.
@@ -412,19 +399,10 @@
     // Scheme B: LLM terminology extraction (reuses meeting_notes_provider;
     // runs in the offline notes phase, never in the realtime path).
     "llm_extract": true,
-    // Hotword list cap; oldest entries are evicted first (rolling vocabulary).
-    //
-    // Measured cost of a bigger list (same audio, padded with random Chinese
-    // names up to each size):
-    //   streaming sherpa: init unchanged (~1 s), decode 20x -> 15.6x realtime
-    //   offline FunASR:   30 s of audio takes 11.6 s -> 14.2 s -> 15.2 s
-    //                     at 100 / 1000 / 5000 terms
-    // Speed is not the limit; ACCURACY is. At 5000 two-character Chinese
-    // names the biasing started stealing ordinary speech: 「分眼都在那边」
-    // came out as 「分眼都郑娜边」. Short pure-CJK terms are the dangerous
-    // ones — entries containing ASCII, or 3+ characters, are far safer.
-    // 1000 is the measured-safe ceiling; before going higher, A/B it with
-    // `python3 meetingscribe.py captions <wav>`.
+    // Hotword list cap. Past it, the least recently seen terms go first
+    // (pinned terms never do). The whole list is pasted into every polish
+    // and notes prompt, and a longer list also tempts the model to treat
+    // its names as people in the meeting — keep it to terms worth having.
     "max_count": 1000
   },
 
@@ -483,32 +461,19 @@
 
   // ── Speech-to-text (STT) provider config ────────────────────────────────────
   "stt": {
+    // The section name is historical (it used to configure FunASR, removed in
+    // 1.0.3); it is kept so old configs and hotword.jsonc need no migration.
     "funasr": {
-      // Parallel instance count: 0 = auto (max(2, cpu_count/2));
-      // >0 = explicit; memory usage scales linearly.
-      "workers": 3,
-      // Auto-chunk + parallel-transcribe when audio is longer than this
-      // (seconds); 0 = always serial.
-      "chunk_secs": 300,
-      // ASR model; downloaded on first run (~400 MB).
-      "model": "paraformer-zh",
-      // Voice-activity-detection model (sentence splitting on long audio).
-      "vad_model": "fsmn-vad",
-      // Punctuation restoration model.
-      "punc_model": "ct-punc",
       // Speaker diarization (voice-print clustering). Empty = off.
       // "cam++" = on: transcript lines become [12.3s] [说话人1] … and the
       // polish / notes prompts keep the speaker attribution (and put real
-      // names on the numbers using the calendar attendees). This switch is
-      // used by EVERY local engine: SenseVoice extracts a cam++ print per line
-      // and clusters the whole meeting (tuning: stt.sensevoice.diarize_*).
-      // COST with FunASR only: speaker ids are only consistent within one
-      // generate() call, so FunASR runs single-pass (roughly `workers`× slower).
+      // names on the numbers using the calendar attendees). SenseVoice
+      // extracts a cam++ print per line and clusters the whole meeting
+      // (tuning: stt.sensevoice.diarize_*).
       "spk_model": "",
-      // Hotwords (space-separated); boosts recognition of proper nouns
-      // (e.g. "sandbox API网关 AI agent Kong GKE"). Shared by batch
-      // transcription AND live captions (captions pick up changes after an
-      // app restart).
+      // Hotwords (space-separated). They reach the LLM prompts (polish,
+      // notes, caption review) and the caption MT glossary; no recognizer
+      // uses them for acoustic biasing.
       //
       // LEAVE THIS EMPTY. The live list lives in hotword.jsonc, which is
       // NOT in version control: the "hotwords" block above mines new terms
@@ -517,34 +482,7 @@
       // ship with the project. Copy hotword.jsonc.example to hotword.jsonc
       // and it takes over from here; a value left inline below still works
       // but gets moved out automatically on the next extraction.
-      "hotword": "",
-      // Filter applied to hotwords BEFORE they reach FunASR's acoustic
-      // biasing (jieba word frequency cutoff). This affects the FunASR path
-      // only — offline transcription and the caption refine pass. The live
-      // captions' sherpa recognizer and every LLM prompt still get the full
-      // list, where the terms demonstrably do work.
-      //
-      // Measured on 11 slices (~440 s) of one real meeting, full 682-term
-      // list against none: 9 slices byte-identical, ZERO terms newly
-      // recognised, and 2 slices where a CORRECT word got corrupted.
-      // Splitting the list explained it — English-only scored a similarity of
-      // exactly 1.0000 (no effect at all), while CJK-only turned 「前面」 into
-      // 「成本」.
-      //
-      // So English is dropped outright: FunASR's seg_tokenize maps any word
-      // missing from the model's 305k-entry English sub-word dictionary to
-      // <unk>, which is 95 of 471 terms here and includes precisely the
-      // valuable ones (CockroachDB, ClickHouse, BigQuery, ChatOps, N4D).
-      // CJK terms encode fine character-by-character and are kept, minus
-      // everyday vocabulary: biasing cannot help there (the model already
-      // gets those right) and can only steal an acoustically similar
-      // neighbour. 成本 scores 4289 and was the observed offender; 容灾 /
-      // 压测 / 冷热存储 / colleague names are absent from jieba's dictionary
-      // entirely, which is exactly the class that needs biasing.
-      //
-      // 1000 keeps 206 of 211 CJK terms, dropping 成本 黄金 转化 合同 拦截.
-      // Lower it if you still see substitutions; 0 disables the filter.
-      "hotword_common_cutoff": 1000
+      "hotword": ""
     },
     "openai": {
       "api_key": "",

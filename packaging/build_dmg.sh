@@ -12,7 +12,7 @@
 #                                       library and no version bump happened.
 #
 # Uses the python3 on PATH, which must already have the runtime dependencies
-# (requirements.txt + torch) and PyInstaller installed. The version comes from
+# (requirements.txt) and PyInstaller installed. The version comes from
 # `__version__` in meetingscribe.py — bump it there, nowhere else.
 set -euo pipefail
 
@@ -95,6 +95,39 @@ trap 'rm -rf "$WORK"' EXIT
 APP="$WORK/dist/MeetingScribe.app"
 [ -d "$APP" ] || { echo "build produced no app" >&2; exit 1; }
 
+# FunASR and opus-mt were removed in 1.0.3 and the spec excludes them with
+# their dependency trees. Fail if any of it still got in: 1.0.0–1.0.2 shipped
+# jieba3k's code in place of jieba (issue #7), and a leftover package is dead
+# weight at best (torch alone was ~250 MB).
+for pkg in funasr modelscope jieba torchaudio kaldiio torch transformers tokenizers \
+           django matplotlib pandas numba llvmlite \
+           PIL cryptography hf_xet pydantic_core openai fastapi uvicorn uvloop \
+           pypinyin _soundfile_data safetensors \
+           PyQt6/Qt6/lib/QtPdf.framework PyQt6/Qt6/lib/QtMultimedia.framework \
+           PyQt6/Qt6/lib/libavcodec.61.dylib sherpa_onnx/lib/libsherpa-onnx-c-api.dylib; do
+    for d in "$APP/Contents/Resources/$pkg" "$APP/Contents/Frameworks/$pkg"; do
+        [ -e "$d" ] && { echo "unexpected package in the app: $d" >&2; exit 1; }
+    done
+done
+
+# The llama-cpp-python wheel ships each library three times as real files
+# (libllama.dylib / .0.dylib / .0.0.1.dylib — pip does not keep symlinks), so
+# PyInstaller copies all three: ~11 MB of duplicates. Keep the `.0` file (the
+# install name every library links against via @rpath) and point the other
+# names at it, as the upstream build tree does. Before codesign, so the
+# signature covers the final layout.
+LLAMA_LIB="$APP/Contents/Frameworks/llama_cpp/lib"
+if [ -d "$LLAMA_LIB" ]; then
+    for real in "$LLAMA_LIB"/lib*.0.dylib; do
+        [ -f "$real" ] && [ ! -L "$real" ] || continue
+        base="$(basename "$real" .0.dylib)"
+        for alias in "$LLAMA_LIB/$base.dylib" "$LLAMA_LIB/$base".0.*.dylib; do
+            [ -f "$alias" ] && [ ! -L "$alias" ] || continue
+            ln -sf "$(basename "$real")" "$alias"
+        done
+    done
+fi
+
 # Ad-hoc signature over the whole bundle (no Developer ID). Required on
 # Apple Silicon for the app to launch at all, and for macOS to remember the
 # microphone permission across launches.
@@ -108,6 +141,14 @@ if [ "$APP_ONLY" = 1 ]; then
     ditto "$APP" dist/MeetingScribe.app
     codesign --verify --deep --strict dist/MeetingScribe.app
     echo "==> $(du -sh dist/MeetingScribe.app | cut -f1)  dist/MeetingScribe.app"
+    # A copy launched from dist/ before this build is now running against a
+    # replaced bundle: modules it imports lazily (llama_cpp on the first
+    # translation) are read from the NEW archive at the OLD offsets and fail
+    # with "Error -3 while decompressing data: incorrect header check".
+    if pgrep -f "$PWD/dist/MeetingScribe.app/Contents/MacOS/MeetingScribe" >/dev/null; then
+        echo "!! MeetingScribe is running from dist/ — quit and reopen it now;" >&2
+        echo "!! until then translation and other lazy imports fail (Error -3)." >&2
+    fi
     exit 0
 fi
 

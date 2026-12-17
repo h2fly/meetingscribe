@@ -148,9 +148,9 @@ dt { font-weight:600; margin-top:12px; } dd { margin:4px 0 0 0; color:var(--text
   The app tells you what it is about to download and roughly how big before it starts.</p>
   <table>
     <tr><th>When</th><th>What</th><th>Size</th></tr>
-    <tr><td>First “Transcribe” or notes</td><td>Chinese speech recognition, segmentation and punctuation models</td><td>~2 GB</td></tr>
+    <tr><td>First “Transcribe” or notes</td><td>SenseVoice speech recognition (GPU version on Apple silicon; ~0.2 GB CPU version elsewhere)</td><td>~0.9 GB</td></tr>
     <tr><td>First live captions (English)</td><td>English streaming recognition + translation model</td><td>~1.7 GB</td></tr>
-    <tr><td>First live captions (Chinese)</td><td>Chinese streaming recognition (+ the Chinese models above)</td><td>~0.2 GB</td></tr>
+    <tr><td>First live captions (Chinese)</td><td>Chinese streaming recognition + second-pass model (translation model as above)</td><td>~0.5 GB</td></tr>
   </table>
   <p>Stay online during the download; progress may sit still for a while, which is normal. Keep at least 5 GB of disk free.</p>
 </section>
@@ -188,7 +188,7 @@ dt { font-weight:600; margin-top:12px; } dd { margin:4px 0 0 0; color:var(--text
     <dt>Generating notes fails</dt>
     <dd>Click “Test” in <b>Settings → Environment</b> and install or log in to claude / codex as it suggests.</dd>
     <dt>Transcription sits at the start</dt>
-    <dd>The first transcription downloads ~2 GB of models first, which takes a few minutes on a slow network.
+    <dd>The first transcription downloads ~0.9 GB of models first, which takes a few minutes on a slow network.
       It won’t happen again.</dd>
     <dt>I need to report a problem</dt>
     <dd>Logs are in <code>~/Documents/meetingscribe/logs/</code>, one file per day — send the file for the day it happened.</dd>

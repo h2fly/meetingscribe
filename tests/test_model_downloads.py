@@ -2,7 +2,7 @@
 Tests for the first-use model download notice: which models a transcription
 or caption session would still have to download, and the sentence that tells
 the user about it. Nothing here touches the network or the real caches —
-MODELSCOPE_CACHE / HF_HUB_CACHE / CONFIG_DIR are pointed into tmp_path.
+HF_HUB_CACHE / CONFIG_DIR are pointed into tmp_path.
 Run: pytest tests/
 """
 
@@ -17,60 +17,23 @@ import meetingscribe as ms
 
 @pytest.fixture(autouse=True)
 def empty_caches(monkeypatch, tmp_path):
-    monkeypatch.setenv("MODELSCOPE_CACHE", str(tmp_path / "ms"))
     monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hf"))
     monkeypatch.setattr(ms, "CONFIG_DIR", tmp_path / "cfg")
     return tmp_path
-
-
-def _put_funasr(tmp_path, alias, weight="model.pt"):
-    mid = ms._FUNASR_MODEL_INFO[alias][0]
-    d = tmp_path / "ms" / "hub" / "models" / mid
-    d.mkdir(parents=True)
-    (d / "configuration.json").write_text("{}")
-    if weight:
-        (d / weight).write_bytes(b"x")
 
 
 def _labels(missing):
     return [name for name, _ in missing]
 
 
-def test_transcription_lists_all_three_on_a_fresh_machine():
-    missing = ms._models_missing_for_transcription({"transcribe_provider": "funasr"})
-    assert _labels(missing) == ["paraformer-large", "FSMN-VAD", "CT-Punc"]
-    assert sum(mb for _, mb in missing) > 2000
-
-
-def test_transcription_nothing_when_cached(empty_caches):
-    for alias in ("paraformer-zh", "fsmn-vad", "ct-punc"):
-        _put_funasr(empty_caches, alias)
-    assert ms._models_missing_for_transcription({"transcribe_provider": "funasr"}) == []
-
-
-def test_config_without_weights_still_counts_as_missing(empty_caches):
-    # An interrupted download leaves configuration.json but no weights.
-    _put_funasr(empty_caches, "ct-punc", weight=None)
-    assert "CT-Punc" in _labels(ms._models_missing_for_transcription({"transcribe_provider": "funasr"}))
-
-
 def test_diarization_adds_campplus():
-    # FunASR's own diarization still pulls the modelscope cam++ ...
-    cfg = {"transcribe_provider": "funasr", "stt": {"funasr": {"spk_model": "cam++"}}}
-    assert "cam++" in _labels(ms._models_missing_for_transcription(cfg))
-    # ... the default SenseVoice path uses the sherpa-onnx export instead.
+    # Speaker labels on the SenseVoice path use the sherpa-onnx cam++ export.
     cfg = {"stt": {"funasr": {"spk_model": "cam++"}}}
     assert "cam++ 声纹" in _labels(ms._models_missing_for_transcription(cfg))
 
 
 def test_cloud_transcription_needs_nothing():
     assert ms._models_missing_for_transcription({"transcribe_provider": "openai"}) == []
-
-
-def test_local_model_dir_is_never_announced(tmp_path):
-    d = tmp_path / "my-model"
-    d.mkdir()
-    assert ms._funasr_model_missing(str(d)) is None
 
 
 def test_captions_en_with_hymt(empty_caches):
@@ -90,12 +53,14 @@ def test_captions_translation_off_skips_mt():
         "Streaming Paraformer zh-en"]
 
 
-def test_captions_zh_refine_and_speaker_share_funasr_entries():
+def test_captions_zh_refine_uses_sensevoice_even_with_retired_engine_setting():
+    # `refine_engine: "funasr"` from an old config is ignored (FunASR was
+    # removed in 1.0.3): the zh refine downloads SenseVoice, nothing else.
     lc = {"language": "zh", "translate_to": "off", "refine": True,
           "refine_engine": "funasr"}
     labels = _labels(ms._models_missing_for_captions({}, lc))
-    assert labels == ["Streaming Paraformer zh-en", "paraformer-large",
-                      "FSMN-VAD", "CT-Punc", "cam++ 声纹"]
+    assert labels == ["Streaming Paraformer zh-en", "SenseVoice Small",
+                      "cam++ 声纹"]
 
 
 def test_captions_nothing_once_downloaded(empty_caches):
@@ -111,17 +76,93 @@ def test_captions_nothing_once_downloaded(empty_caches):
     assert ms._models_missing_for_captions({}, lc) == []
 
 
-def test_marian_checks_hf_cache(empty_caches):
+def test_retired_marian_setting_announces_hymt():
+    # opus-mt went with torch / transformers in 1.0.3: an old config naming
+    # it translates with Hy-MT, so Hy-MT is what gets downloaded.
     lc = {"language": "en", "translate_to": "zh", "mt_provider": "marian",
           "asr_model_dir": "/somewhere", "speaker_id": {"enabled": False},
           "en_punct": False, "refine": False}
-    assert len(ms._models_missing_for_captions({}, lc)) == 2
-    for repo in ("Helsinki-NLP/opus-mt-zh-en", "Helsinki-NLP/opus-mt-en-zh"):
-        snap = (empty_caches / "hf" / ("models--" + repo.replace("/", "--"))
-                / "snapshots" / "abc")
-        snap.mkdir(parents=True)
-        (snap / "model.safetensors").write_bytes(b"x")
-    assert ms._models_missing_for_captions({}, lc) == []
+    assert _labels(ms._models_missing_for_captions({}, lc)) == ["Hy-MT3 1.8B"]
+
+
+# ── Hy-MT GGUF: download, mirror, re-download ───────────────────────────────
+
+_GGUF = b"GGUF" + b"\0" * 60
+
+
+def _fake_download(monkeypatch, fail=(), body=_GGUF):
+    """`_caption_download` stand-in: records URLs, fails for hosts in `fail`."""
+    urls = []
+
+    def dl(url, dest):
+        urls.append(url)
+        if any(h in url for h in fail):
+            raise OSError(f"unreachable: {url}")
+        Path(dest).write_bytes(body)
+    monkeypatch.setattr(ms, "_caption_download", dl)
+    return urls
+
+
+REPO, FILE = "tencent/Hy-MT3-1.8B-GGUF", "Hy-MT3-1.8B-Q4_K_M.gguf"
+
+
+def test_gguf_missing_is_downloaded_from_hugging_face(empty_caches, monkeypatch):
+    urls = _fake_download(monkeypatch)
+    path = ms._ensure_mt_gguf(REPO, FILE)
+    assert path.read_bytes() == _GGUF
+    assert urls == [f"https://huggingface.co/{REPO}/resolve/main/{FILE}"]
+    assert not (path.parent / (FILE + ".part")).exists()
+
+
+def test_gguf_falls_back_to_modelscope(empty_caches, monkeypatch):
+    urls = _fake_download(monkeypatch, fail=("huggingface.co",))
+    path = ms._ensure_mt_gguf(REPO, FILE)
+    assert path.read_bytes() == _GGUF
+    assert urls[1] == ("https://modelscope.cn/models/Tencent-Hunyuan/"
+                       f"Hy-MT3-1.8B-GGUF/resolve/master/{FILE}")
+
+
+def test_gguf_both_sources_failing_names_both(empty_caches, monkeypatch):
+    _fake_download(monkeypatch, fail=("huggingface.co", "modelscope.cn"))
+    with pytest.raises(RuntimeError) as e:
+        ms._ensure_mt_gguf(REPO, FILE)
+    assert "Hugging Face" in str(e.value) and "ModelScope" in str(e.value)
+    assert not list((empty_caches / "cfg" / "models").iterdir())
+
+
+def test_gguf_present_and_valid_is_not_downloaded(empty_caches, monkeypatch):
+    urls = _fake_download(monkeypatch)
+    target = empty_caches / "cfg" / "models" / FILE
+    target.parent.mkdir(parents=True)
+    target.write_bytes(_GGUF)
+    assert ms._ensure_mt_gguf(REPO, FILE) == target and urls == []
+
+
+def test_gguf_that_is_not_a_gguf_is_downloaded_again(empty_caches, monkeypatch):
+    urls = _fake_download(monkeypatch)
+    target = empty_caches / "cfg" / "models" / FILE
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"<html>404</html>")
+    assert ms._ensure_mt_gguf(REPO, FILE).read_bytes() == _GGUF
+    assert len(urls) == 1
+
+
+def test_gguf_refresh_replaces_a_file_that_would_not_load(empty_caches, monkeypatch):
+    urls = _fake_download(monkeypatch)
+    target = empty_caches / "cfg" / "models" / FILE
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"GGUF truncated")
+    assert ms._ensure_mt_gguf(REPO, FILE, refresh=True).read_bytes() == _GGUF
+    assert len(urls) == 1
+
+
+def test_downloaded_non_gguf_is_rejected(empty_caches, monkeypatch):
+    # A captive portal answering 200 with HTML must not become the model.
+    urls = _fake_download(monkeypatch, body=b"<html>login</html>")
+    with pytest.raises(RuntimeError, match="not a GGUF"):
+        ms._ensure_mt_gguf(REPO, FILE)
+    assert len(urls) == 2
+    assert not (empty_caches / "cfg" / "models" / FILE).exists()
 
 
 def test_explicit_gguf_path_is_not_announced():
